@@ -29,13 +29,13 @@ def main():
     db_path = ROOT / ".cache/mhgu_atlas/atlas.sqlite"
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         files = {row[0] for row in db.execute(
-            "SELECT path FROM files WHERE path LIKE 'nativeNX/arc/weapon/w%/%.arc' "
+            "SELECT path FROM files WHERE path LIKE 'nativeNX/arc/weapon/%/%.arc' "
             "OR path LIKE 'nativeNX/arc/player/com/_/%/%.arc' "
             "OR path LIKE 'nativeNX/arc/otomo/mod/%/_.arc'"
         )}
         entries = db.execute(
             "SELECT kind, record_key, name, aliases, fields_json, source, record_offset FROM game_records "
-            "WHERE kind IN ('武器', '防具', '随从武器', '随从防具') ORDER BY game_id, record_key"
+            "WHERE kind IN ('武器', '防具', '随从武器', '随从防具', '猎虫') ORDER BY game_id, record_key"
         ).fetchall()
 
     series_path = ROOT / next(entry[5] for entry in entries if entry[0] == "防具")
@@ -55,7 +55,12 @@ def main():
         fields = json.loads(fields_json)
         by_name = {field["name"]: field["value"] for field in fields if "name" in field}
         by_label = {field["label"]: field["value"] for field in fields if "label" in field}
-        order = by_label["显示顺序"] if kind == "防具" else by_name["mSortID"]
+        if kind == "防具":
+            order = by_label["显示顺序"]
+        elif kind == "猎虫":
+            order = by_name["mIndex"]
+        else:
+            order = by_name["mSortID"]
         selection = None
         palettes = (0, 0)
         if kind == "武器":
@@ -65,6 +70,11 @@ def main():
             selection = int(second)
             weapon_models[group][selection] = model
             palettes = (by_name["mColorIndex"],) * 2
+        elif kind == "猎虫":
+            # Hunter profile field 5 was reserved for the unused w05 category.
+            group = 5
+            model = by_name["mModelId"]
+            paths = {3: f"nativeNX/arc/weapon/bug/{model:03}.arc"}
         elif kind == "防具":
             model = by_label["模型 ID"]
             part = int(second)

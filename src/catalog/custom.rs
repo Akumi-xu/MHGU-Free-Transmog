@@ -92,6 +92,7 @@ fn category(slot: &str) -> Option<usize> {
         && code.len() == 2
         && let Ok(weapon) = code.parse::<usize>()
         && weapon < WEAPON_COUNT
+        && weapon != crate::KINSECT
         && !MODELS[weapon].is_empty()
     {
         return Some(weapon);

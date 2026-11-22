@@ -45,6 +45,8 @@ const SECOND_PART_TYPES: u32 = 0x3745;
 const EQUIP_PARTS: [u32; 6] = [7, 4, 0, 1, 2, 3];
 
 // Appearance categories are weapon types 0–14, then head, chest, arms, waist and legs.
+// Field 5 has no equippable weapon in GU. Reuse it in both profiles and sets.
+const KINSECT: usize = 5;
 const WEAPON_COUNT: usize = 15;
 const CATEGORY_COUNT: usize = 20;
 const STOCK: u16 = 0;
@@ -210,7 +212,9 @@ fn replace_choices(choices: &[u16; CATEGORY_COUNT], refresh: bool) {
         }
         if category >= 15 {
             mask |= 1 << (category - 14);
-        } else if Some(category) == weapon {
+        } else if Some(category) == weapon
+            || (category == KINSECT && weapon == Some(usize::from(INSECT_GLAIVE)))
+        {
             mask |= 1;
         }
     }
@@ -223,8 +227,9 @@ fn model_category(part: u32, weapon: u8) -> Option<usize> {
     match part {
         0..=3 => Some(16 + part as usize),
         4 => Some(15),
-        MAIN_WEAPON if weapon < 15 => Some(weapon.into()),
-        SUB_WEAPON if weapon < 15 && weapon != INSECT_GLAIVE => Some(weapon.into()),
+        MAIN_WEAPON if weapon < 15 && usize::from(weapon) != KINSECT => Some(weapon.into()),
+        SUB_WEAPON if weapon == INSECT_GLAIVE => Some(KINSECT),
+        SUB_WEAPON if weapon < 15 && usize::from(weapon) != KINSECT => Some(weapon.into()),
         _ => None,
     }
 }
@@ -351,6 +356,7 @@ fn render_part(player: u32, part: u32, arg: u32) -> u32 {
     let result = original!(player, part, arg);
     if let Some(hunter) = rendered_hunter(player)
         && let Some(category) = model_category(part, hunter.weapon)
+        && category != KINSECT
         && let Some((model, palette)) = catalog::appearance_color(
             category,
             rendered_selection(hunter, category),
@@ -386,7 +392,8 @@ fn hidden_weapon(object: u32) -> bool {
     if let Some(hunter) = rendered_hunter(player) {
         let weapon = usize::from(hunter.weapon);
         return (word(player + MODEL_PARTS + 4 * MAIN_WEAPON) == object
-            || word(player + MODEL_PARTS + 4 * SUB_WEAPON) == object)
+            || (hunter.weapon != INSECT_GLAIVE
+                && word(player + MODEL_PARTS + 4 * SUB_WEAPON) == object))
             && preview_selection(hunter, weapon).is_none()
             && hide_selected_weapon(player, visibility(weapon));
     }

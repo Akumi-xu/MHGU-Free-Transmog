@@ -24,7 +24,6 @@ pub(crate) const CANCEL: u32 = 0x4000;
 const SEARCH: u32 = 0x1000;
 const CLEAR_SEARCH: u32 = 0x8000;
 const RESTORE_LOOK: u32 = 0x400;
-const FIRST_CATALOG_ROW: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -48,7 +47,7 @@ impl Layout {
     }
 }
 
-const PARTS: [(&CStr, &CStr); 8] = [
+const PARTS: [(&CStr, &CStr); 9] = [
     (c"武器外观", c"Weapon Appearance"),
     (c"头部外观", c"Head Appearance"),
     (c"身体外观", c"Chest Appearance"),
@@ -57,9 +56,11 @@ const PARTS: [(&CStr, &CStr); 8] = [
     (c"脚部外观", c"Legs Appearance"),
     (c"随从猫", c"Palicoes"),
     (c"幻化组合", c"Appearance Sets"),
+    (c"猎虫外观", c"Kinsect Appearance"),
 ];
 const PALICO_ROW: usize = 6;
 const SETS_ROW: usize = 7;
+const KINSECT_ROW: usize = 8;
 const APPLY_SET: (&CStr, &CStr) = (c"应用组合", c"Apply Set");
 const SAVE_SET: (&CStr, &CStr) = (c"保存当前幻化", c"Save Current Appearance");
 
@@ -108,11 +109,20 @@ impl Target {
     }
 
     fn is_hunter_weapon(self) -> bool {
-        matches!(self, Self::Hunter(category) if category < WEAPON_COUNT)
+        matches!(self, Self::Hunter(category) if category < WEAPON_COUNT && category != crate::KINSECT)
+    }
+
+    fn first_catalog_row(self) -> usize {
+        if self == Self::Hunter(crate::KINSECT) {
+            1
+        } else {
+            2
+        }
     }
 
     fn part_label(self, chinese: bool) -> &'static CStr {
         let row = match self {
+            Self::Hunter(crate::KINSECT) => KINSECT_ROW,
             Self::Hunter(category) if category >= 15 => category - 14,
             Self::Hunter(_) => 0,
             Self::Cat(_, slot) => slot,
@@ -349,10 +359,17 @@ impl Menu {
         }
     }
 
+    fn part_count(&self) -> usize {
+        KINSECT_ROW
+            + usize::from(
+                hunter(Some(self.player)).is_some_and(|h| h.weapon == crate::INSECT_GLAIVE),
+            )
+    }
+
     fn parts(&mut self) {
         self.screen = Screen::Parts;
         self.heading = None;
-        self.setup_page(PARTS.len(), usize::from(self.part_row));
+        self.setup_page(self.part_count(), usize::from(self.part_row));
         self.draw();
         help(
             63,
@@ -459,12 +476,12 @@ impl Menu {
                     if self.query.is_empty() || self.models.is_empty() {
                         usize::from(current == EMPTY_LOOK)
                     } else {
-                        FIRST_CATALOG_ROW
+                        target.first_catalog_row()
                     }
                 },
-                |index| index + FIRST_CATALOG_ROW,
+                |index| index + target.first_catalog_row(),
             );
-        self.setup_page(self.models.len() + FIRST_CATALOG_ROW, focus);
+        self.setup_page(self.models.len() + target.first_catalog_row(), focus);
         self.draw();
         self.appearance_help(target);
     }
@@ -544,7 +561,7 @@ impl Menu {
     fn return_to_looks(&mut self, target: Target, row: usize, skip_preview: bool) {
         self.screen = Screen::Appearances(target);
         self.skip_preview = skip_preview.then_some(row);
-        self.setup_page(self.models.len() + FIRST_CATALOG_ROW, row);
+        self.setup_page(self.models.len() + target.first_catalog_row(), row);
         self.draw();
         self.appearance_help(target);
     }
@@ -615,7 +632,9 @@ impl Menu {
 
     fn label(&self, index: usize) -> Option<&CStr> {
         match self.screen {
-            Screen::Parts => PARTS.get(index).map(|&pair| localized(self.chinese, pair)),
+            Screen::Parts => PARTS[..self.part_count()]
+                .get(index)
+                .map(|&pair| localized(self.chinese, pair)),
             Screen::Cats => self.cats.get(index).map(|cat| cat.name.as_c_str()),
             Screen::CatParts => PARTS[..palico::PART_COUNT]
                 .get(index)
@@ -642,12 +661,12 @@ impl Menu {
             Screen::Appearances(target) if index == 1 && target.is_hunter_weapon() => {
                 Some(localized(self.chinese, (c"隐藏武器", c"Hide Weapon")))
             }
-            Screen::Appearances(_) if index == 1 => {
+            Screen::Appearances(target) if index == 1 && target.first_catalog_row() == 2 => {
                 Some(localized(self.chinese, (c"无装备外观", c"Unequipped Look")))
             }
-            Screen::Appearances(_) => self
+            Screen::Appearances(target) => self
                 .models
-                .get(index - FIRST_CATALOG_ROW)
+                .get(index - target.first_catalog_row())
                 .map(|entry| localized(self.chinese, entry.labels)),
         }
     }
@@ -847,13 +866,19 @@ impl Menu {
                 play_sound(1);
                 self.cats();
             }
-            Screen::Parts if pressed & CONFIRM != 0 && row < PARTS.len() => {
-                let category = if row == 0 {
+            Screen::Parts if pressed & CONFIRM != 0 && row < self.part_count() => {
+                let category = if row == KINSECT_ROW {
+                    crate::KINSECT
+                } else if row == 0 {
                     usize::from(h.weapon)
                 } else {
                     14 + row
                 };
-                if row == 0 && (category >= WEAPON_COUNT || catalog::MODELS[category].is_empty()) {
+                if row == 0
+                    && (category >= WEAPON_COUNT
+                        || category == crate::KINSECT
+                        || catalog::MODELS[category].is_empty())
+                {
                     play_sound(3);
                     return;
                 }
@@ -883,9 +908,9 @@ impl Menu {
                 }
                 let model = match row {
                     0 => STOCK,
-                    1 => EMPTY_LOOK,
+                    1 if target.first_catalog_row() == 2 => EMPTY_LOOK,
                     _ => {
-                        let Some(entry) = self.models.get(row - FIRST_CATALOG_ROW) else {
+                        let Some(entry) = self.models.get(row - target.first_catalog_row()) else {
                             return;
                         };
                         entry.selection
@@ -899,7 +924,7 @@ impl Menu {
                     });
                 } else if self.skip_preview != Some(row)
                     && (model != target.selected()
-                        || (target.is_hunter_weapon() && row >= FIRST_CATALOG_ROW))
+                        || (target.is_hunter_weapon() && row >= target.first_catalog_row()))
                 {
                     target.preview(h, model);
                 } else {
