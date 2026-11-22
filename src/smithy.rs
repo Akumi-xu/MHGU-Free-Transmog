@@ -1,11 +1,11 @@
-use alloc::{ffi::CString, format, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, ffi::CString, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::{ffi::CStr, ptr::addr_of_mut};
 use log::info;
 
 use crate::{
-    BASE, Hunter, STOCK, byte, catalog::MODELS, clear_preview, hunter, keyboard, palico,
-    preview_model, selected, storage, word,
+    BASE, EMPTY_LOOK, Hunter, STOCK, Visibility, WEAPON_COUNT, byte, catalog, clear_preview,
+    hunter, keyboard, palico, preview_model, selected, sets, storage, visibility, word,
 };
 
 const SMITH_UPDATE: u32 = 0x6f_1ae8;
@@ -23,6 +23,8 @@ pub(crate) const CONFIRM: u32 = 0x2000;
 pub(crate) const CANCEL: u32 = 0x4000;
 const SEARCH: u32 = 0x1000;
 const CLEAR_SEARCH: u32 = 0x8000;
+const RESTORE_LOOK: u32 = 0x400;
+const FIRST_CATALOG_ROW: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -46,7 +48,7 @@ impl Layout {
     }
 }
 
-const PARTS: [(&CStr, &CStr); 7] = [
+const PARTS: [(&CStr, &CStr); 8] = [
     (c"武器外观", c"Weapon Appearance"),
     (c"头部外观", c"Head Appearance"),
     (c"身体外观", c"Chest Appearance"),
@@ -54,16 +56,42 @@ const PARTS: [(&CStr, &CStr); 7] = [
     (c"腰部外观", c"Waist Appearance"),
     (c"脚部外观", c"Legs Appearance"),
     (c"随从猫", c"Palicoes"),
+    (c"幻化组合", c"Appearance Sets"),
 ];
-const PALICO_ROW: usize = PARTS.len() - 1;
+const PALICO_ROW: usize = 6;
+const SETS_ROW: usize = 7;
+const APPLY_SET: (&CStr, &CStr) = (c"应用组合", c"Apply Set");
+const SAVE_SET: (&CStr, &CStr) = (c"保存当前幻化", c"Save Current Appearance");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Parts,
     Cats,
     CatParts,
+    Sets,
+    SetActions,
     Appearances(Target),
+    WeaponHide(Target),
+    Confirm(Action),
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Look {
+        target: Target,
+        selection: u16,
+        row: usize,
+    },
+    HideWeapon(Target, Visibility),
+    Set,
+}
+
+const ANSWERS: [(&CStr, &CStr); 2] = [(c"是", c"Yes"), (c"否", c"No")];
+const WEAPON_HIDE_MODES: [(&CStr, &CStr); 3] = [
+    (c"始终显示", c"Always Show"),
+    (c"一直隐藏", c"Always Hide"),
+    (c"仅收起时隐藏", c"Hide While Sheathed"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
@@ -77,6 +105,10 @@ impl Target {
             Self::Hunter(category) => category,
             Self::Cat(_, slot) => palico::category(slot),
         }
+    }
+
+    fn is_hunter_weapon(self) -> bool {
+        matches!(self, Self::Hunter(category) if category < WEAPON_COUNT)
     }
 
     fn part_label(self, chinese: bool) -> &'static CStr {
@@ -134,10 +166,14 @@ struct Menu {
     part_row: u8,
     cat_row: usize,
     cat_part_row: usize,
+    set_row: usize,
+    sets: Option<sets::Library>,
+    set_labels: Vec<CString>,
     cats: Vec<palico::Cat>,
-    models: Vec<usize>,
+    models: Vec<catalog::MenuAppearance>,
     query: String,
     keyboard: u32,
+    skip_preview: Option<usize>,
     status: Option<CString>,
     status_index: u32,
     heading: Option<CString>,
@@ -154,10 +190,14 @@ static mut MENU: Menu = Menu {
     part_row: 0,
     cat_row: 0,
     cat_part_row: 0,
+    set_row: 0,
+    sets: None,
+    set_labels: Vec::new(),
     cats: Vec::new(),
     models: Vec::new(),
     query: String::new(),
     keyboard: 0,
+    skip_preview: None,
     status: None,
     status_index: 72,
     heading: None,
@@ -341,12 +381,55 @@ impl Menu {
         );
     }
 
+    fn show_sets(&mut self) {
+        let library = self.sets.as_ref().unwrap();
+        let empty = if self.chinese { "空槽" } else { "Empty" };
+        self.set_labels = (0..sets::COUNT)
+            .map(|slot| {
+                let label = library
+                    .name(slot)
+                    .and_then(|name| name.to_str().ok())
+                    .unwrap_or(empty);
+                CString::new(format!("{:02}  {label}", slot + 1)).unwrap()
+            })
+            .collect();
+        self.screen = Screen::Sets;
+        self.heading = Some(localized(self.chinese, PARTS[SETS_ROW]).to_owned());
+        self.setup_page(sets::COUNT, self.set_row);
+        self.draw();
+        help(
+            69,
+            self.chinese,
+            (
+                c"选择一个猎人幻化组合。",
+                c"Choose a hunter appearance set.",
+            ),
+        );
+    }
+
+    fn show_set_actions(&mut self) {
+        self.screen = Screen::SetActions;
+        self.heading = Some(self.set_labels[self.set_row].clone());
+        let saved = self.sets.as_ref().unwrap().name(self.set_row).is_some();
+        self.setup_page(if saved { 2 } else { 1 }, 0);
+        self.draw();
+        help(
+            63,
+            self.chinese,
+            (
+                c"应用或保存猎人的武器和防具幻化。",
+                c"Apply or save the hunter's weapon and armor appearances.",
+            ),
+        );
+    }
+
     fn appearances(&mut self, h: Hunter, target: Target) {
         self.screen = Screen::Appearances(target);
         self.filter(h, target, String::new());
     }
 
     fn filter(&mut self, h: Hunter, target: Target, query: String) {
+        self.skip_preview = None;
         // Japanese and Chinese names can be entered with full-width Latin characters.
         let normalized: String = query
             .chars()
@@ -357,34 +440,31 @@ impl Menu {
             })
             .collect();
         let normalized = normalized.trim();
-        let group = MODELS[target.category()];
-        let mut matches: Vec<_> = group
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                (entry.visible_to(h.gender) && entry.matches(normalized)).then_some(index)
-            })
-            .collect();
-        if matches.is_empty() {
+        self.models = catalog::menu_appearances(target.category(), h.gender, normalized);
+        if self.models.is_empty() {
             play_sound(3);
         }
-        matches.sort_unstable_by_key(|&index| (group[index].order, index));
         self.query = if normalized.is_empty() {
             String::new()
         } else {
             query
         };
-        self.models = matches;
         let current = target.selected();
         let focus = self
             .models
             .iter()
-            .position(|&index| group[index].model == current)
-            .map_or(
-                usize::from(!self.query.is_empty() && !self.models.is_empty()),
-                |index| index + 1,
+            .position(|entry| entry.matches_selection(current))
+            .map_or_else(
+                || {
+                    if self.query.is_empty() || self.models.is_empty() {
+                        usize::from(current == EMPTY_LOOK)
+                    } else {
+                        FIRST_CATALOG_ROW
+                    }
+                },
+                |index| index + FIRST_CATALOG_ROW,
             );
-        self.setup_page(self.models.len() + 1, focus);
+        self.setup_page(self.models.len() + FIRST_CATALOG_ROW, focus);
         self.draw();
         self.appearance_help(target);
     }
@@ -396,17 +476,131 @@ impl Menu {
         let part = target.part_label(self.chinese).to_str().unwrap_or("");
         self.heading = CString::new(format!("{part} {page}/{pages}")).ok();
         let status = match (self.chinese, self.query.is_empty(), target.can_preview()) {
-            (true, true, true) => "X 搜索　左右翻页　选中预览，确认应用",
-            (true, true, false) => "X 搜索　左右翻页　确认后随从出场时显示",
-            (true, false, _) => "X 重新搜索　Y 清除筛选　左右翻页",
-            (false, true, true) => "X Search   Left/Right Page   Confirm to apply",
-            (false, true, false) => "X Search   Left/Right Page   Apply for next deployment",
-            (false, false, _) => "X Search again   Y Clear filter   Left/Right Page",
+            (true, false, _) if self.models.is_empty() => "没有匹配的外观　X 重搜　Y 清除　ZL 还原",
+            (false, false, _) if self.models.is_empty() => "No matching looks   X Search   Y Clear",
+            (true, true, true) => "X 搜索　ZL 还原　左右翻页　光标预览",
+            (true, true, false) => "X 搜索　ZL 还原　确认后随从出场时显示",
+            (true, false, _) => "X 重新搜索　Y 清除筛选　ZL 还原",
+            (false, true, true) => "X Search   ZL Restore   Left/Right Page",
+            (false, true, false) => "X Search   ZL Restore   Apply for next deployment",
+            (false, false, _) => "X Search   Y Clear filter   ZL Restore",
         };
         if let Ok(status) = CString::new(status) {
             self.status = Some(status);
             self.status_index ^= 1;
             help_text(self.status_index, self.status.as_deref().unwrap());
+        }
+    }
+
+    fn confirm(&mut self, action: Action) {
+        let prompt = match action {
+            Action::Look {
+                selection: STOCK, ..
+            } => {
+                clear_previews();
+                (
+                    c"还原该部位的装备外观？",
+                    c"Restore this equipment slot's look?",
+                )
+            }
+            Action::Look {
+                selection: EMPTY_LOOK,
+                ..
+            } => (c"应用无装备外观？", c"Apply the unequipped look?"),
+            Action::Look { .. } => (c"应用所选外观？", c"Apply the selected appearance?"),
+            Action::HideWeapon(_, Visibility::Shown) => {
+                (c"始终显示武器？", c"Always show the weapon?")
+            }
+            Action::HideWeapon(_, Visibility::AlwaysHidden) => {
+                (c"一直隐藏武器？", c"Always hide the weapon?")
+            }
+            Action::HideWeapon(_, Visibility::HiddenWhileSheathed) => (
+                c"仅在武器收起时隐藏？",
+                c"Hide the weapon only while sheathed?",
+            ),
+            Action::Set => (c"应用幻化组合？", c"Apply this appearance set?"),
+        };
+        self.screen = Screen::Confirm(action);
+        self.heading = Some(localized(self.chinese, prompt).to_owned());
+        self.setup_page(ANSWERS.len(), 1);
+        self.draw();
+        play_sound(1);
+        help(66, self.chinese, prompt);
+    }
+
+    fn weapon_hide_modes(&mut self, target: Target) {
+        let title = (c"武器隐藏方式", c"Weapon Visibility");
+        clear_previews();
+        self.screen = Screen::WeaponHide(target);
+        self.heading = Some(localized(self.chinese, title).to_owned());
+        self.setup_page(
+            WEAPON_HIDE_MODES.len(),
+            visibility(target.category()) as usize,
+        );
+        self.draw();
+        help(66, self.chinese, title);
+    }
+
+    fn return_to_looks(&mut self, target: Target, row: usize, skip_preview: bool) {
+        self.screen = Screen::Appearances(target);
+        self.skip_preview = skip_preview.then_some(row);
+        self.setup_page(self.models.len() + FIRST_CATALOG_ROW, row);
+        self.draw();
+        self.appearance_help(target);
+    }
+
+    fn finish_confirmation(&mut self, action: Action, yes: bool) {
+        clear_previews();
+        let success = match action {
+            Action::Look {
+                target,
+                selection,
+                row,
+            } => {
+                let applied = yes && target.choose(selection);
+                let row = if applied && selection == STOCK {
+                    0
+                } else {
+                    row
+                };
+                self.return_to_looks(target, row, !applied);
+                applied
+            }
+            Action::HideWeapon(target, mode) => {
+                let applied = yes && storage::choose_visibility(target.category(), mode);
+                self.return_to_looks(target, 1, false);
+                applied
+            }
+            Action::Set => {
+                let applied = yes && self.sets.as_ref().unwrap().apply(self.set_row);
+                if applied {
+                    self.show_sets();
+                } else {
+                    self.show_set_actions();
+                }
+                applied
+            }
+        };
+        if !yes {
+            play_sound(2);
+        } else if success {
+            play_sound(1);
+            help(
+                65,
+                self.chinese,
+                match action {
+                    Action::Look {
+                        selection: STOCK, ..
+                    } => (c"已还原装备外观。", c"Equipment look restored."),
+                    Action::Look { .. } => (c"外观已应用。", c"Appearance applied."),
+                    Action::HideWeapon(..) => {
+                        (c"已保存武器显示设置。", c"Weapon visibility saved.")
+                    }
+                    Action::Set => (c"已应用幻化组合。", c"Appearance set applied."),
+                },
+            );
+        } else {
+            self.set_save_error();
         }
     }
 
@@ -426,18 +620,35 @@ impl Menu {
             Screen::CatParts => PARTS[..palico::PART_COUNT]
                 .get(index)
                 .map(|&pair| localized(self.chinese, pair)),
-            Screen::Appearances(_) if index == 0 && self.models.is_empty() => Some(localized(
-                self.chinese,
-                (c"没有匹配的外观", c"No matching looks"),
-            )),
+            Screen::Sets => self.set_labels.get(index).map(CString::as_c_str),
+            Screen::SetActions => {
+                let saved = self.sets.as_ref()?.name(self.set_row).is_some();
+                match (saved, index) {
+                    (true, 0) => Some(localized(self.chinese, APPLY_SET)),
+                    (true, 1) | (false, 0) => Some(localized(self.chinese, SAVE_SET)),
+                    _ => None,
+                }
+            }
+            Screen::Confirm(_) => ANSWERS
+                .get(index)
+                .map(|&pair| localized(self.chinese, pair)),
+            Screen::WeaponHide(_) => WEAPON_HIDE_MODES
+                .get(index)
+                .map(|&pair| localized(self.chinese, pair)),
             Screen::Appearances(_) if index == 0 => Some(localized(
                 self.chinese,
                 (c"还原装备外观", c"Restore Equipment Look"),
             )),
-            Screen::Appearances(target) => self.models.get(index - 1).map(|&model| {
-                let entry = &MODELS[target.category()][model];
-                localized(self.chinese, (entry.zh, entry.en))
-            }),
+            Screen::Appearances(target) if index == 1 && target.is_hunter_weapon() => {
+                Some(localized(self.chinese, (c"隐藏武器", c"Hide Weapon")))
+            }
+            Screen::Appearances(_) if index == 1 => {
+                Some(localized(self.chinese, (c"无装备外观", c"Unequipped Look")))
+            }
+            Screen::Appearances(_) => self
+                .models
+                .get(index - FIRST_CATALOG_ROW)
+                .map(|entry| localized(self.chinese, entry.labels)),
         }
     }
 
@@ -465,11 +676,42 @@ impl Menu {
     fn discard(&mut self) {
         self.owner = 0;
         self.keyboard = 0;
+        self.sets = None;
         clear_previews();
     }
 
     fn tick(&mut self, h: Hunter, pressed: u32, repeat: u32) {
         let ui = self.owner;
+        if self.screen == Screen::SetActions && self.keyboard != 0 {
+            if let Some(result) = keyboard::result(self.keyboard) {
+                self.keyboard = 0;
+                if let Some(name) = result {
+                    let name = if name.is_empty() {
+                        format!(
+                            "{} {:02}",
+                            if self.chinese { "组合" } else { "Set" },
+                            self.set_row + 1
+                        )
+                    } else {
+                        name
+                    };
+                    if self.sets.as_mut().unwrap().save(self.set_row, &name) {
+                        self.show_sets();
+                        play_sound(1);
+                        help(
+                            65,
+                            self.chinese,
+                            (c"已保存幻化组合。", c"Appearance set saved."),
+                        );
+                    } else {
+                        self.set_save_error();
+                    }
+                } else {
+                    self.show_set_actions();
+                }
+            }
+            return;
+        }
         if let Screen::Appearances(target) = self.screen {
             if self.keyboard != 0 {
                 if let Some(result) = keyboard::result(self.keyboard) {
@@ -504,6 +746,15 @@ impl Menu {
                 self.filter(h, target, String::new());
                 return;
             }
+            if pressed & RESTORE_LOOK != 0 {
+                let row = selector_index(ui + self.layout.selector());
+                self.confirm(Action::Look {
+                    target,
+                    selection: STOCK,
+                    row,
+                });
+                return;
+            }
         }
         if pressed & CANCEL != 0 {
             play_sound(2);
@@ -511,6 +762,10 @@ impl Menu {
                 Screen::Parts => self.restore(),
                 Screen::Cats => self.parts(),
                 Screen::CatParts => self.cats(),
+                Screen::Sets => self.parts(),
+                Screen::SetActions => self.show_sets(),
+                Screen::Confirm(action) => self.finish_confirmation(action, false),
+                Screen::WeaponHide(target) => self.return_to_looks(target, 1, false),
                 Screen::Appearances(Target::Hunter(_)) => {
                     clear_previews();
                     self.parts();
@@ -526,6 +781,7 @@ impl Menu {
             unsafe { core::mem::transmute(BASE.load(Relaxed) + 0x54_ee98) };
         let selector = ui + self.layout.selector();
         if pressed & CONFIRM == 0 && move_cursor(selector, repeat) != 0 {
+            self.skip_preview = None;
             self.draw();
             if let Screen::Appearances(target) = self.screen {
                 self.appearance_help(target);
@@ -533,6 +789,47 @@ impl Menu {
         }
         let row = selector_index(selector);
         match self.screen {
+            Screen::Confirm(action) if pressed & CONFIRM != 0 => {
+                self.finish_confirmation(action, row == 0);
+            }
+            Screen::WeaponHide(target)
+                if pressed & CONFIRM != 0 && row < WEAPON_HIDE_MODES.len() =>
+            {
+                self.confirm(Action::HideWeapon(target, Visibility::ALL[row]));
+            }
+            Screen::Parts if pressed & CONFIRM != 0 && row == SETS_ROW => {
+                if let Some(library) = sets::Library::load() {
+                    self.part_row = row as u8;
+                    self.sets = Some(library);
+                    play_sound(1);
+                    self.show_sets();
+                } else {
+                    self.set_save_error();
+                }
+            }
+            Screen::Sets if pressed & CONFIRM != 0 && row < sets::COUNT => {
+                self.set_row = row;
+                play_sound(1);
+                self.show_set_actions();
+            }
+            Screen::SetActions if pressed & CONFIRM != 0 => {
+                let library = self.sets.as_ref().unwrap();
+                if row == 0 && library.name(self.set_row).is_some() {
+                    self.confirm(Action::Set);
+                } else if let Some(manager) =
+                    keyboard::open(library.name(self.set_row).unwrap_or(c""))
+                {
+                    self.keyboard = manager;
+                    help(
+                        75,
+                        self.chinese,
+                        (
+                            c"输入组合名称并确认保存。",
+                            c"Name the set and confirm to save.",
+                        ),
+                    );
+                }
+            }
             Screen::Parts if pressed & CONFIRM != 0 && row == PALICO_ROW => {
                 self.cats = palico::roster();
                 if self.cats.is_empty() {
@@ -556,7 +853,7 @@ impl Menu {
                 } else {
                     14 + row
                 };
-                if row == 0 && (category >= 15 || MODELS[category].is_empty()) {
+                if row == 0 && (category >= WEAPON_COUNT || catalog::MODELS[category].is_empty()) {
                     play_sound(3);
                     return;
                 }
@@ -576,31 +873,34 @@ impl Menu {
                 self.appearances(h, Target::Cat(self.cats[self.cat_row].key, row));
             }
             Screen::Appearances(target) => {
-                if self.models.is_empty() {
+                if row == 1 && target.is_hunter_weapon() {
+                    if pressed & CONFIRM != 0 {
+                        self.weapon_hide_modes(target);
+                    } else {
+                        clear_previews();
+                    }
                     return;
                 }
-                let model = if row == 0 {
-                    STOCK
-                } else {
-                    let Some(&index) = self.models.get(row - 1) else {
-                        return;
-                    };
-                    MODELS[target.category()][index].model
+                let model = match row {
+                    0 => STOCK,
+                    1 => EMPTY_LOOK,
+                    _ => {
+                        let Some(entry) = self.models.get(row - FIRST_CATALOG_ROW) else {
+                            return;
+                        };
+                        entry.selection
+                    }
                 };
                 if pressed & CONFIRM != 0 {
-                    if target.choose(model) {
-                        clear_previews();
-                        play_sound(1);
-                        help(65, self.chinese, (c"外观已应用。", c"Appearance applied."));
-                    } else {
-                        play_sound(3);
-                        help(
-                            67,
-                            self.chinese,
-                            (c"无法保存幻化。", c"Could not save the appearance."),
-                        );
-                    }
-                } else if model != target.selected() {
+                    self.confirm(Action::Look {
+                        target,
+                        selection: model,
+                        row,
+                    });
+                } else if self.skip_preview != Some(row)
+                    && (model != target.selected()
+                        || (target.is_hunter_weapon() && row >= FIRST_CATALOG_ROW))
+                {
                     target.preview(h, model);
                 } else {
                     clear_previews();
@@ -608,6 +908,18 @@ impl Menu {
             }
             _ => {}
         }
+    }
+
+    fn set_save_error(&self) {
+        play_sound(3);
+        help(
+            67,
+            self.chinese,
+            (
+                c"无法读取或保存幻化。",
+                c"Could not read or save the appearance.",
+            ),
+        );
     }
 }
 

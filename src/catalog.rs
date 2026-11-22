@@ -1,7 +1,11 @@
+use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+pub(crate) mod custom;
+
 const STOCK_MODEL: usize = usize::MAX;
+const VARIANT: u16 = 1 << 15;
 
 pub(crate) struct Appearance {
     pub model: u16,
@@ -11,6 +15,8 @@ pub(crate) struct Appearance {
     pub en: &'static CStr,
     search: &'static str,
     available: (u8, usize),
+    series: u16,
+    palettes: [u8; 2],
 }
 
 impl Appearance {
@@ -30,7 +36,31 @@ impl Appearance {
             en,
             search,
             available: (genders, STOCK_MODEL),
+            series: 0,
+            palettes: [0; 2],
         }
+    }
+
+    const fn variant(mut self, series: u16, palettes: [u8; 2]) -> Self {
+        self.series = VARIANT | series;
+        self.palettes(palettes)
+    }
+
+    const fn palettes(mut self, palettes: [u8; 2]) -> Self {
+        self.palettes = palettes;
+        self
+    }
+
+    pub fn selection(&self) -> u16 {
+        if self.series == 0 {
+            self.model
+        } else {
+            self.series
+        }
+    }
+
+    pub fn matches_selection(&self, choice: u16) -> bool {
+        self.selection() == choice || self.model == choice
     }
 
     const fn with_optional_model(
@@ -57,15 +87,6 @@ impl Appearance {
         };
         self.genders & available & (1 << gender) != 0
     }
-
-    pub fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self
-                .search
-                .as_bytes()
-                .windows(query.len())
-                .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
-    }
 }
 
 include!("catalog_data.rs");
@@ -89,11 +110,92 @@ pub(crate) fn load_optional_models() {
     log::info!("[free_transmog] found {} optional model archives", found);
 }
 
-pub(crate) fn supports_model(category: usize, model: u16, gender: Option<u8>) -> bool {
+#[derive(Clone, Copy)]
+pub(crate) struct MenuAppearance {
+    pub labels: (&'static CStr, &'static CStr),
+    pub selection: u16,
+    model: u16,
+}
+
+impl MenuAppearance {
+    pub fn matches_selection(self, choice: u16) -> bool {
+        self.selection == choice || (self.model != 0 && self.model == choice)
+    }
+}
+
+fn text_matches(text: &str, query: &str) -> bool {
+    query.is_empty()
+        || text
+            .as_bytes()
+            .windows(query.len())
+            .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+}
+
+pub(crate) fn menu_appearances(category: usize, gender: u8, query: &str) -> Vec<MenuAppearance> {
+    let mut stock: Vec<_> = MODELS[category]
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.visible_to(gender) && text_matches(entry.search, query))
+        .collect();
+    stock.sort_unstable_by_key(|&(index, entry)| (entry.order, index));
+    stock
+        .into_iter()
+        .map(|(_, entry)| MenuAppearance {
+            labels: (entry.zh, entry.en),
+            selection: entry.selection(),
+            model: entry.model,
+        })
+        .chain(custom::menu_appearances(category, gender, query))
+        .collect()
+}
+
+fn entries_for_model(category: usize, model: u16) -> impl Iterator<Item = &'static Appearance> {
     let group = MODELS[category];
     let first = group.partition_point(|entry| entry.model < model);
     group[first..]
         .iter()
-        .take_while(|entry| entry.model == model)
-        .any(|entry| gender.is_none_or(|gender| entry.visible_to(gender)))
+        .take_while(move |entry| entry.model == model)
+}
+
+fn appearance_for_selection(
+    category: usize,
+    choice: u16,
+    gender: Option<u8>,
+) -> Option<&'static Appearance> {
+    if choice == 0 {
+        return None;
+    }
+    let model = if choice & VARIANT != 0 {
+        let lookups = if category < 15 {
+            WEAPON_MODELS[category]
+        } else if category < 20 {
+            &ARMOR_MODELS
+        } else {
+            return None;
+        };
+        *lookups.get(usize::from(choice & !VARIANT))?
+    } else {
+        choice
+    };
+    entries_for_model(category, model).find(|entry| {
+        entry.matches_selection(choice) && gender.is_none_or(|gender| entry.visible_to(gender))
+    })
+}
+
+pub(crate) fn supports_selection(category: usize, choice: u16) -> bool {
+    (choice == crate::EMPTY_LOOK && category >= crate::WEAPON_COUNT)
+        || custom::model_number(choice).is_some()
+        || appearance_for_selection(category, choice, None).is_some()
+}
+
+pub(crate) fn hunter_model(category: usize, choice: u16, gender: u8) -> Option<u16> {
+    if let Some(model) = custom::model_number(choice) {
+        return custom::available(category, model, gender).then_some(model);
+    }
+    appearance_for_selection(category, choice, Some(gender)).map(|entry| entry.model)
+}
+
+pub(crate) fn appearance_color(category: usize, choice: u16, gender: u8) -> Option<(u16, u8)> {
+    let entry = appearance_for_selection(category, choice, Some(gender))?;
+    Some((entry.model, entry.palettes[usize::from(gender)]))
 }

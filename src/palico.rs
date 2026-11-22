@@ -2,7 +2,7 @@ use alloc::{ffi::CString, format, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::{
-    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, catalog, part_idle, word,
+    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, part_idle, word,
 };
 
 mod profile;
@@ -79,11 +79,11 @@ pub(crate) fn roster() -> Vec<Cat> {
 }
 
 fn local_actor(player: u32) -> Option<(Key, usize)> {
-    if byte(player + PLAYER_FLAGS) & AI_CAT != AI_CAT {
-        return None;
-    }
     let manager = manager();
-    if manager == 0 || !(0..4).any(|slot| word(manager + ACTORS + 4 * slot) == player) {
+    if manager == 0
+        || !(0..4).any(|slot| word(manager + ACTORS + 4 * slot) == player)
+        || byte(player + PLAYER_FLAGS) & AI_CAT != AI_CAT
+    {
         return None;
     }
     let offset = word(player + PLAYER_EQUIP).checked_sub(manager + ROSTER)?;
@@ -139,7 +139,7 @@ pub(crate) fn clear_preview() {
     }
 }
 
-pub(crate) fn model_for(player: u32, part: u32) -> Option<u32> {
+pub(crate) fn selection_for(player: u32, part: u32) -> Option<(usize, u16)> {
     let slot = MODEL_PARTS
         .iter()
         .position(|&draw_part| draw_part == part)?;
@@ -153,8 +153,15 @@ pub(crate) fn model_for(player: u32, part: u32) -> Option<u32> {
     } else {
         selected(key, slot)
     };
-    (model != STOCK && catalog::supports_model(category(slot), model, Some(0)))
-        .then_some(u32::from(model))
+    (model != STOCK).then_some((category(slot), model))
+}
+
+pub(crate) fn rendered_category(player: u32, part: u32) -> Option<usize> {
+    let slot = MODEL_PARTS
+        .iter()
+        .position(|&draw_part| draw_part == part)?;
+    local_actor(player)?;
+    Some(category(slot))
 }
 
 pub(crate) fn refresh_flags(player: u32) -> u32 {

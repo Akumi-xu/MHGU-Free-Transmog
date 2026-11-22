@@ -3,9 +3,11 @@
 extern crate alloc;
 
 mod catalog;
+mod custom_parts;
 mod itembox;
 mod keyboard;
 mod palico;
+mod sets;
 mod smithy;
 mod storage;
 
@@ -14,29 +16,70 @@ use log::{error, info};
 
 const UPDATE: u32 = 0x28_61f0;
 const REQUEST_MODEL: u32 = 0x28_99fc;
+const RENDER_PART: u32 = 0x28_799c;
+const RENDER_PALICO_PART: u32 = 0x28_3bb8;
+const EQUIPMENT_TABLES: u32 = 0x185_6b18;
+const PALETTE_COLOR: u32 = 0x13_f670;
+const MATERIAL_COLOR: u32 = 0x53_ae0c;
+const BARE_PART: u32 = 0x28_9f5c;
+const DRAW_MODEL: u32 = 0x89_4ff0;
+const DRAW_SHADOW: u32 = 0x51_bed0;
 const PLAYER_MANAGER: u32 = 0x188_5b58;
 const UI_MANAGER: u32 = 0x189_9458;
 const SESSION: u32 = 0x188_ca48;
 const PLAYER_EQUIP: u32 = 5060;
 const PLAYER_MODE: u32 = 5064;
 const PLAYER_FLAGS: u32 = 5068;
+const WEAPON_STATE: u32 = 0x2749;
+const WEAPON_DRAWN: u8 = 1;
 const CAT_ACTOR: u8 = 1 << 3;
 const MODEL_PARTS: u32 = 9092;
+const BARE_FLAGS: u32 = 9312;
 const EQUIP_FLAGS: u32 = 9344;
 const PART_LOAD_STATE: u32 = 4984;
+const PART_MODEL: u32 = 4992;
 const MAIN_WEAPON: u32 = 7;
 const SUB_WEAPON: u32 = 8;
 const INSECT_GLAIVE: u8 = 13;
 const SECOND_PART_TYPES: u32 = 0x3745;
+const EQUIP_PARTS: [u32; 6] = [7, 4, 0, 1, 2, 3];
 
 // Appearance categories are weapon types 0–14, then head, chest, arms, waist and legs.
+const WEAPON_COUNT: usize = 15;
 const CATEGORY_COUNT: usize = 20;
 const STOCK: u16 = 0;
+const EMPTY_LOOK: u16 = u16::MAX;
 static BASE: AtomicU32 = AtomicU32::new(0);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_OWNER: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static CHOICES: [AtomicU16; CATEGORY_COUNT] = [const { AtomicU16::new(STOCK) }; CATEGORY_COUNT];
+static WEAPON_VISIBILITY: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Visibility {
+    Shown,
+    AlwaysHidden,
+    HiddenWhileSheathed,
+}
+
+impl Visibility {
+    const ALL: [Self; 3] = [Self::Shown, Self::AlwaysHidden, Self::HiddenWhileSheathed];
+
+    fn at(modes: u32, weapon: usize) -> Self {
+        match (modes >> (2 * weapon)) & 3 {
+            1 => Self::AlwaysHidden,
+            2 => Self::HiddenWhileSheathed,
+            _ => Self::Shown,
+        }
+    }
+
+    fn set(self, modes: &mut u32, weapon: usize) {
+        let shift = 2 * weapon;
+        *modes = (*modes & !(3 << shift)) | ((self as u32) << shift);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Hunter {
@@ -101,13 +144,15 @@ fn equipped_hunter(address: u32, in_town: bool) -> Option<Hunter> {
 }
 
 fn save_select_hunter(player: u32) -> Option<Hunter> {
-    if word(player + PLAYER_MODE) != 2 || byte(player + PLAYER_FLAGS) & CAT_ACTOR != 0 {
-        return None;
-    }
     let base = BASE.load(Relaxed);
     let players = word(base + PLAYER_MANAGER);
     let ui = word(base + UI_MANAGER);
-    if players == 0 || word(players + 44) != player || ui == 0 {
+    if players == 0
+        || word(players + 44) != player
+        || ui == 0
+        || word(player + PLAYER_MODE) != 2
+        || byte(player + PLAYER_FLAGS) & CAT_ACTOR != 0
+    {
         return None;
     }
     let title = word(ui + 380);
@@ -184,6 +229,22 @@ fn model_category(part: u32, weapon: u8) -> Option<usize> {
     }
 }
 
+fn rendered_hunter(player: u32) -> Option<Hunter> {
+    hunter(Some(player)).or_else(|| save_select_hunter(player))
+}
+
+fn rendered_selection(hunter: Hunter, category: usize) -> u16 {
+    preview_selection(hunter, category).unwrap_or_else(|| selected(category))
+}
+
+fn preview_selection(hunter: Hunter, category: usize) -> Option<u16> {
+    let preview = PREVIEW.load(Relaxed);
+    (hunter.in_town
+        && PREVIEW_OWNER.load(Relaxed) == hunter.address
+        && preview >> 16 == category as u32 + 1)
+        .then_some(preview as u16)
+}
+
 // The model requests use render part order (chest through head), while the equip update takes head first.
 fn part_idle(player: u32, part: u32) -> bool {
     let object = word(player + MODEL_PARTS + 4 * part);
@@ -196,11 +257,12 @@ fn has_second_part(weapon: u8) -> bool {
 
 #[forge::hook(offset = 0x28_61f0)]
 fn update_equipment(player: u32) -> u32 {
-    let mut ready = palico::refresh_flags(player);
+    let cat_ready = palico::refresh_flags(player);
+    let mut ready = cat_ready;
     if PENDING.load(Relaxed) != 0 {
         if let Some(hunter) = hunter(Some(player)).filter(|h| h.in_town) {
             let requested = PENDING.swap(0, Relaxed);
-            for (slot, part) in [7, 4, 0, 1, 2, 3].into_iter().enumerate() {
+            for (slot, part) in EQUIP_PARTS.into_iter().enumerate() {
                 let bit = 1 << slot;
                 if requested & bit != 0
                     && part_idle(player, part)
@@ -218,32 +280,176 @@ fn update_equipment(player: u32) -> u32 {
         let flags = (player + EQUIP_FLAGS) as *mut u32;
         unsafe { flags.write_volatile(flags.read_volatile() | ready) };
     }
-    original!(player)
+    let result = original!(player);
+    // A different palette can use the already loaded model. Reapply its material
+    // colors, including on restore when the real equipment has the same model.
+    if ready != 0
+        && let Some(hunter) = hunter(Some(player))
+    {
+        let render: extern "C" fn(u32, u32, u32) -> u32 =
+            unsafe { core::mem::transmute(BASE.load(Relaxed) + RENDER_PART) };
+        for (slot, part) in EQUIP_PARTS.into_iter().enumerate() {
+            if ready & (1 << slot) != 0 && part_idle(player, part) {
+                render(player, part, 0);
+            }
+        }
+        if ready & 1 != 0 && has_second_part(hunter.weapon) && part_idle(player, SUB_WEAPON) {
+            render(player, SUB_WEAPON, 0);
+        }
+    }
+    if cat_ready & 6 != 0 {
+        let render: extern "C" fn(u32, u32, u32) -> u32 =
+            unsafe { core::mem::transmute(BASE.load(Relaxed) + RENDER_PALICO_PART) };
+        for (bit, part) in [(2, 4), (4, 0)] {
+            if cat_ready & bit != 0 && part_idle(player, part) {
+                render(player, part, 0);
+            }
+        }
+    }
+    result
 }
 
 #[forge::hook(offset = 0x28_99fc)]
 fn request_model(player: u32, part: u32, stock_model: u32) -> u32 {
-    let override_id = if stock_model != u32::MAX {
-        hunter(Some(player))
-            .or_else(|| save_select_hunter(player))
-            .and_then(|h| {
-                let category = model_category(part, h.weapon)?;
-                let preview = PREVIEW.load(Relaxed);
-                let model = if h.in_town
-                    && PREVIEW_OWNER.load(Relaxed) == player
-                    && preview >> 16 == category as u32 + 1
-                {
-                    preview as u16
-                } else {
-                    selected(category)
-                };
-                catalog::supports_model(category, model, Some(h.gender)).then_some(u32::from(model))
-            })
-            .or_else(|| palico::model_for(player, part))
-    } else {
-        None
+    if stock_model == u32::MAX {
+        return original!(player, part, stock_model);
+    }
+    let appearance = rendered_hunter(player)
+        .and_then(|h| {
+            let category = model_category(part, h.weapon)?;
+            Some((category, rendered_selection(h, category), h.gender))
+        })
+        .or_else(|| {
+            palico::selection_for(player, part)
+                .map(|(category, selection)| (category, selection, 0))
+        });
+    let Some((category, selection, gender)) = appearance else {
+        return original!(player, part, stock_model);
     };
-    original!(player, part, override_id.unwrap_or(stock_model))
+    let model = if selection == EMPTY_LOOK && part <= 4 {
+        let bare: extern "C" fn(u32, u32) -> u32 =
+            unsafe { core::mem::transmute(BASE.load(Relaxed) + BARE_PART) };
+        if part_idle(player, part) {
+            let flags = (player + BARE_FLAGS) as *mut u8;
+            unsafe { flags.write_volatile(flags.read_volatile() | (1 << part)) };
+        }
+        bare(player, part)
+    } else if let Some(model) = catalog::hunter_model(category, selection, gender) {
+        if part <= 4 && part_idle(player, part) {
+            let flags = (player + BARE_FLAGS) as *mut u8;
+            unsafe { flags.write_volatile(flags.read_volatile() & !(1 << part)) };
+        }
+        u32::from(model)
+    } else {
+        stock_model
+    };
+    original!(player, part, model)
+}
+
+#[forge::hook(offset = 0x28_799c)]
+fn render_part(player: u32, part: u32, arg: u32) -> u32 {
+    let result = original!(player, part, arg);
+    if let Some(hunter) = rendered_hunter(player)
+        && let Some(category) = model_category(part, hunter.weapon)
+        && let Some((model, palette)) = catalog::appearance_color(
+            category,
+            rendered_selection(hunter, category),
+            hunter.gender,
+        )
+    {
+        apply_palette(player, part, model, palette);
+    }
+    result
+}
+
+#[forge::hook(offset = 0x28_3bb8)]
+fn render_palico_part(player: u32, part: u32, arg: u32) -> u32 {
+    let result = original!(player, part, arg);
+    if !matches!(part, 0 | 4) {
+        return result;
+    }
+    if let Some((category, selection)) = palico::selection_for(player, part)
+        && let Some((model, palette)) = catalog::appearance_color(category, selection, 0)
+    {
+        apply_palette(player, part, model, palette);
+    }
+    result
+}
+
+fn hidden_weapon(object: u32) -> bool {
+    // uPlParts are parented to their actor. Only the registered local weapon
+    // parts are hidden, so the model, joints and actions still update normally.
+    let player = word(object + 48);
+    if player == 0 {
+        return false;
+    }
+    if let Some(hunter) = rendered_hunter(player) {
+        let weapon = usize::from(hunter.weapon);
+        return (word(player + MODEL_PARTS + 4 * MAIN_WEAPON) == object
+            || word(player + MODEL_PARTS + 4 * SUB_WEAPON) == object)
+            && preview_selection(hunter, weapon).is_none()
+            && hide_selected_weapon(player, visibility(weapon));
+    }
+    palico::selection_for(player, MAIN_WEAPON).is_some_and(|(_, choice)| choice == EMPTY_LOOK)
+        && word(player + MODEL_PARTS + 4 * MAIN_WEAPON) == object
+}
+
+fn visibility(weapon: usize) -> Visibility {
+    Visibility::at(WEAPON_VISIBILITY.load(Relaxed), weapon)
+}
+
+fn hide_selected_weapon(player: u32, visibility: Visibility) -> bool {
+    match visibility {
+        Visibility::Shown => false,
+        Visibility::AlwaysHidden => true,
+        Visibility::HiddenWhileSheathed => {
+            word(player + PLAYER_MODE) != 0 || byte(player + WEAPON_STATE) & WEAPON_DRAWN == 0
+        }
+    }
+}
+
+#[forge::hook(offset = 0x89_4ff0)]
+fn draw_model(object: u32, view: u32) -> u32 {
+    if hidden_weapon(object) {
+        0
+    } else {
+        original!(object, view)
+    }
+}
+
+#[forge::hook(offset = 0x51_bed0)]
+fn draw_shadow(object: u32, view: u32) -> u32 {
+    if hidden_weapon(object) {
+        0
+    } else {
+        original!(object, view)
+    }
+}
+
+fn apply_palette(player: u32, part: u32, model: u16, palette: u8) {
+    let object = word(player + MODEL_PARTS + 4 * part);
+    if object == 0 || word(object + PART_MODEL) != u32::from(model) {
+        return;
+    }
+
+    let base = BASE.load(Relaxed);
+    let tables = word(base + EQUIPMENT_TABLES);
+    if tables != 0 {
+        let lookup: extern "C" fn(&mut u32, u32, u32) -> u32 =
+            unsafe { core::mem::transmute(base + PALETTE_COLOR) };
+        let apply: extern "C" fn(u32, &u32, u32) -> u32 =
+            unsafe { core::mem::transmute(base + MATERIAL_COLOR) };
+        let mut color = 0;
+        lookup(&mut color, tables, u32::from(palette));
+        apply(object, &color, 3);
+        log::debug!(
+            "[free_transmog] render part {} model {} palette {} RGBA {:08x}",
+            part,
+            model,
+            palette,
+            color
+        );
+    }
 }
 
 #[forge::entry]
@@ -253,6 +459,15 @@ fn main() {
         || word(base + UPDATE + 4) != 0xe24d_df59
         || word(base + REQUEST_MODEL) != 0xe92d_4070
         || word(base + REQUEST_MODEL + 4) != 0xe1a0_5001
+        || word(base + RENDER_PART) != 0xe92d_48f0
+        || word(base + RENDER_PART + 4) != 0xe24d_d008
+        || word(base + RENDER_PALICO_PART) != 0xe92d_41f0
+        || word(base + RENDER_PALICO_PART + 4) != 0xe24d_d008
+        || word(base + PALETTE_COLOR) != 0xe92d_4830
+        || word(base + MATERIAL_COLOR) != 0xe92d_4bf0
+        || word(base + BARE_PART) != 0xe92d_4830
+        || word(base + DRAW_MODEL) != 0xe92d_4ff0
+        || word(base + DRAW_SHADOW) != 0xe92d_4ff0
         || !smithy::compatible(base)
         || !itembox::compatible(base)
     {
@@ -261,7 +476,12 @@ fn main() {
     }
     BASE.store(base, Relaxed);
     catalog::load_optional_models();
+    custom_parts::install(base);
     forge::install_hook!(base, request_model);
+    forge::install_hook!(base, render_part);
+    forge::install_hook!(base, render_palico_part);
+    forge::install_hook!(base, draw_model);
+    forge::install_hook!(base, draw_shadow);
     forge::install_hook!(base, update_equipment);
     smithy::install(base);
     itembox::install(base);

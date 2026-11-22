@@ -5,13 +5,69 @@ use forge::mt::fs::{MtFile, OpenMode};
 use forge::mt::object::Object;
 use log::info;
 
-use crate::{CATEGORY_COUNT, STOCK, catalog, replace_choices, selected};
+use crate::{
+    CATEGORY_COUNT, EMPTY_LOOK, STOCK, Visibility, WEAPON_COUNT, WEAPON_VISIBILITY, catalog,
+    replace_choices, selected,
+};
 
 const PATHS: [&CStr; 2] = [c"savedata:/free_transmog.a", c"savedata:/free_transmog.b"];
-const BODY_SIZE: usize = 8 + 2 * CATEGORY_COUNT;
+pub(crate) const OLD_OUTFIT_SIZE: usize = 2 * CATEGORY_COUNT;
+pub(crate) const OUTFIT_SIZE: usize = OLD_OUTFIT_SIZE + 4;
+const BODY_SIZE: usize = 8 + OUTFIT_SIZE;
 const RECORD_SIZE: usize = BODY_SIZE + 4;
 static LOADED: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Outfit {
+    choices: [u16; CATEGORY_COUNT],
+    visibility: u32,
+}
+
+impl Outfit {
+    pub(crate) const EMPTY: Self = Self {
+        choices: [STOCK; CATEGORY_COUNT],
+        visibility: 0,
+    };
+
+    pub(crate) fn decode(bytes: &[u8]) -> Self {
+        let legacy = bytes.len() == OLD_OUTFIT_SIZE;
+        let mut outfit = Self::EMPTY;
+        if !legacy {
+            outfit.visibility = u32::from_le_bytes(bytes[OLD_OUTFIT_SIZE..].try_into().unwrap());
+        }
+        for (category, field) in bytes[..OLD_OUTFIT_SIZE].chunks_exact(2).enumerate() {
+            let choice = u16::from_le_bytes([field[0], field[1]]);
+            if legacy && category < WEAPON_COUNT {
+                let mode = match choice {
+                    EMPTY_LOOK => Visibility::AlwaysHidden,
+                    0xfffe => Visibility::HiddenWhileSheathed,
+                    _ => Visibility::Shown,
+                };
+                mode.set(&mut outfit.visibility, category);
+            }
+            if catalog::supports_selection(category, choice) {
+                outfit.choices[category] = choice;
+            }
+        }
+        outfit
+    }
+
+    pub(crate) fn encode(self, bytes: &mut [u8]) {
+        for (field, choice) in bytes[..OLD_OUTFIT_SIZE]
+            .chunks_exact_mut(2)
+            .zip(self.choices)
+        {
+            field.copy_from_slice(&choice.to_le_bytes());
+        }
+        bytes[OLD_OUTFIT_SIZE..].copy_from_slice(&self.visibility.to_le_bytes());
+    }
+
+    fn apply(self, refresh: bool) {
+        replace_choices(&self.choices, refresh);
+        WEAPON_VISIBILITY.store(self.visibility, Relaxed);
+    }
+}
 
 pub(crate) struct Mount;
 
@@ -55,23 +111,22 @@ pub(crate) fn write_record(path: &CStr, data: &[u8]) -> bool {
     written == data.len()
 }
 
-fn read(path: &CStr) -> Option<(u32, [u16; CATEGORY_COUNT])> {
+fn read(path: &CStr) -> Option<(u32, Outfit)> {
     let mut data = [0; RECORD_SIZE];
-    if read_record(path, &mut data)? != RECORD_SIZE
-        || &data[..4] != b"TMG1"
-        || checksum(&data[..BODY_SIZE]) != u32::from_le_bytes(data[BODY_SIZE..].try_into().ok()?)
+    let size = read_record(path, &mut data)?;
+    let expected = match &data[..4] {
+        b"TMG1" | b"TMG2" => RECORD_SIZE - 4,
+        b"TMG3" => RECORD_SIZE,
+        _ => return None,
+    };
+    let body = expected - 4;
+    if size != expected
+        || checksum(&data[..body]) != u32::from_le_bytes(data[body..size].try_into().ok()?)
     {
         return None;
     }
     let revision = u32::from_le_bytes(data[4..8].try_into().ok()?);
-    let mut choices = [STOCK; CATEGORY_COUNT];
-    for (index, field) in data[8..BODY_SIZE].chunks_exact(2).enumerate() {
-        let model = u16::from_le_bytes([field[0], field[1]]);
-        if catalog::supports_model(index, model, None) {
-            choices[index] = model;
-        }
-    }
-    Some((revision, choices))
+    Some((revision, Outfit::decode(&data[8..body])))
 }
 
 pub(crate) fn load(refresh: bool) -> bool {
@@ -85,9 +140,9 @@ pub(crate) fn load(refresh: bool) -> bool {
         .into_iter()
         .filter_map(read)
         .max_by_key(|(revision, _)| *revision);
-    if let Some((revision, choices)) = latest {
+    if let Some((revision, outfit)) = latest {
         REVISION.store(revision, Relaxed);
-        replace_choices(&choices, refresh);
+        outfit.apply(refresh);
         info!("[free_transmog] loaded appearance profile {}", revision);
     }
     LOADED.store(true, Relaxed);
@@ -101,29 +156,56 @@ pub(crate) fn choose(category: usize, model: u16) -> bool {
     if selected(category) == model {
         return true;
     }
+    let mut outfit = current_outfit();
+    outfit.choices[category] = model;
+    if !apply_outfit(outfit) {
+        return false;
+    }
+    info!(
+        "[free_transmog] saved category {} selection {}",
+        category, model
+    );
+    true
+}
+
+pub(crate) fn choose_visibility(weapon: usize, mode: Visibility) -> bool {
+    if !load(true) {
+        return false;
+    }
+    let mut outfit = current_outfit();
+    mode.set(&mut outfit.visibility, weapon);
+    apply_outfit(outfit)
+}
+
+pub(crate) fn current_outfit() -> Outfit {
+    Outfit {
+        choices: core::array::from_fn(selected),
+        visibility: WEAPON_VISIBILITY.load(Relaxed),
+    }
+}
+
+pub(crate) fn apply_outfit(outfit: Outfit) -> bool {
+    if !load(true) {
+        return false;
+    }
+    if outfit == current_outfit() {
+        return true;
+    }
     let Some(_mount) = Mount::open() else {
         return false;
     };
-    let mut choices = core::array::from_fn(selected);
-    choices[category] = model;
     let revision = REVISION.load(Relaxed) + 1;
     let mut data = [0; RECORD_SIZE];
-    data[..4].copy_from_slice(b"TMG1");
+    data[..4].copy_from_slice(b"TMG3");
     data[4..8].copy_from_slice(&revision.to_le_bytes());
-    for (field, selection) in data[8..BODY_SIZE].chunks_exact_mut(2).zip(choices) {
-        field.copy_from_slice(&selection.to_le_bytes());
-    }
+    outfit.encode(&mut data[8..BODY_SIZE]);
     let hash = checksum(&data[..BODY_SIZE]);
     data[BODY_SIZE..].copy_from_slice(&hash.to_le_bytes());
     let path = PATHS[(revision & 1) as usize];
-    if !write_record(path, &data) || read(path) != Some((revision, choices)) {
+    if !write_record(path, &data) || read(path) != Some((revision, outfit)) {
         return false;
     }
     REVISION.store(revision, Relaxed);
-    replace_choices(&choices, true);
-    info!(
-        "[free_transmog] saved category {} model {}",
-        category, model
-    );
+    outfit.apply(true);
     true
 }
