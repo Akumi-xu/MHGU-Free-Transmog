@@ -2,11 +2,11 @@ use alloc::{ffi::CString, format, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::{
-    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, part_idle, word,
+    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, part_idle, slots, word,
 };
 
 mod profile;
-pub(crate) use profile::{choose, load, selected};
+pub(crate) use profile::{choose, load_for, selected};
 
 const MANAGER: u32 = 0x188_5468;
 const ACTORS: u32 = 28;
@@ -26,6 +26,7 @@ pub(crate) const PART_COUNT: usize = MODEL_PARTS.len();
 
 static PREVIEW_KEY: AtomicU64 = AtomicU64::new(0);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
+static PREVIEW_PROFILE: AtomicU32 = AtomicU32::new(u32::MAX);
 static PENDING: [AtomicU8; ROSTER_SIZE] = [const { AtomicU8::new(0) }; ROSTER_SIZE];
 
 pub(crate) struct Cat {
@@ -118,11 +119,18 @@ fn refresh(key_to_update: Key, slot: usize) {
 }
 
 pub(crate) fn preview(key: Key, slot: usize, model: u16) {
+    let Some(profile) = slots::current() else {
+        return;
+    };
     let choice = ((slot as u32 + 1) << 16) | u32::from(model);
-    if PREVIEW_KEY.load(Relaxed) == key && PREVIEW.load(Relaxed) == choice {
+    if PREVIEW_PROFILE.load(Relaxed) == profile as u32
+        && PREVIEW_KEY.load(Relaxed) == key
+        && PREVIEW.load(Relaxed) == choice
+    {
         return;
     }
     clear_preview();
+    PREVIEW_PROFILE.store(profile as u32, Relaxed);
     PREVIEW_KEY.store(key, Relaxed);
     PREVIEW.store(choice, Relaxed);
     refresh(key, slot);
@@ -144,8 +152,10 @@ pub(crate) fn selection_for(player: u32, part: u32) -> Option<(usize, u16)> {
         .iter()
         .position(|&draw_part| draw_part == part)?;
     let (key, _) = local_actor(player)?;
+    let profile = slots::current()?;
     let choice = PREVIEW.load(Relaxed);
     let model = if word(player + PLAYER_MODE) == 1
+        && PREVIEW_PROFILE.load(Relaxed) == profile as u32
         && PREVIEW_KEY.load(Relaxed) == key
         && choice >> 16 == slot as u32 + 1
     {

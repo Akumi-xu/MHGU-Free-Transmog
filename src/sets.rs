@@ -2,6 +2,7 @@ use alloc::{vec, vec::Vec};
 use core::ffi::CStr;
 use log::info;
 
+use crate::slots;
 use crate::storage::{self, OLD_OUTFIT_SIZE, OUTFIT_SIZE, Outfit};
 
 pub(crate) const COUNT: usize = 36;
@@ -10,7 +11,8 @@ const NAME_SIZE: usize = 105;
 const OLD_ENTRY_SIZE: usize = NAME_SIZE + OLD_OUTFIT_SIZE;
 const ENTRY_SIZE: usize = NAME_SIZE + OUTFIT_SIZE;
 const BODY_SIZE: usize = 8 + COUNT * ENTRY_SIZE;
-const PATHS: [&CStr; 2] = [
+const STEM: &str = "free_transmog_sets";
+const LEGACY: [&CStr; 2] = [
     c"savedata:/free_transmog_sets.a",
     c"savedata:/free_transmog_sets.b",
 ];
@@ -28,12 +30,13 @@ const EMPTY: Set = Set {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Library {
+    profile: usize,
     revision: u32,
     entries: Vec<Set>,
 }
 
 impl Library {
-    fn read(path: &CStr) -> Option<Self> {
+    fn read(path: &CStr, profile: usize) -> Option<Self> {
         let mut bytes = vec![0; BODY_SIZE + 4];
         let size = storage::read_record(path, &mut bytes)?;
         let (count, entry_size) = match &bytes[..4] {
@@ -62,19 +65,31 @@ impl Library {
             entry.outfit = Outfit::decode(&raw[NAME_SIZE..]);
         }
         Some(Self {
+            profile,
             revision: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
             entries,
         })
     }
 
     pub(crate) fn load() -> Option<Self> {
+        let profile = slots::current()?;
         let _mount = storage::Mount::open()?;
         Some(
-            PATHS
-                .into_iter()
-                .filter_map(Self::read)
+            (0..2)
+                .filter_map(|copy| Self::read(&slots::path(STEM, profile, copy), profile))
                 .max_by_key(|file| file.revision)
+                .or_else(|| {
+                    if slots::legacy(profile) {
+                        LEGACY
+                            .into_iter()
+                            .filter_map(|path| Self::read(path, profile))
+                            .max_by_key(|file| file.revision)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(Self {
+                    profile,
                     revision: 0,
                     entries: vec![EMPTY; COUNT],
                 }),
@@ -90,7 +105,8 @@ impl Library {
         if name.is_empty()
             || name.len() >= NAME_SIZE
             || name.as_bytes().contains(&0)
-            || !storage::load(true)
+            || slots::current() != Some(self.profile)
+            || !storage::load_for(self.profile)
         {
             return false;
         }
@@ -98,12 +114,13 @@ impl Library {
             return false;
         };
         let mut next = Self {
+            profile: self.profile,
             revision: self.revision + 1,
             entries: self.entries.clone(),
         };
         next.entries[slot] = EMPTY;
         next.entries[slot].name[..name.len()].copy_from_slice(name.as_bytes());
-        next.entries[slot].outfit = storage::current_outfit();
+        next.entries[slot].outfit = storage::current_outfit(self.profile);
 
         let mut bytes = vec![0; BODY_SIZE + 4];
         bytes[..4].copy_from_slice(b"TMS2");
@@ -118,8 +135,10 @@ impl Library {
         }
         let check = storage::checksum(&bytes[..BODY_SIZE]);
         bytes[BODY_SIZE..].copy_from_slice(&check.to_le_bytes());
-        let path = PATHS[(next.revision & 1) as usize];
-        if !storage::write_record(path, &bytes) || Self::read(path).as_ref() != Some(&next) {
+        let path = slots::path(STEM, self.profile, (next.revision & 1) as usize);
+        if !storage::write_record(&path, &bytes)
+            || Self::read(&path, self.profile).as_ref() != Some(&next)
+        {
             return false;
         }
         *self = next;
@@ -128,7 +147,8 @@ impl Library {
     }
 
     pub(crate) fn apply(&self, slot: usize) -> bool {
-        let applied = self.name(slot).is_some() && storage::apply_outfit(self.entries[slot].outfit);
+        let applied = self.name(slot).is_some()
+            && storage::apply_outfit(self.profile, self.entries[slot].outfit);
         if applied {
             info!("[free_transmog] applied appearance set {}", slot + 1);
         }

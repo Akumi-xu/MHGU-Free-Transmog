@@ -4,25 +4,32 @@ extern crate alloc;
 
 mod catalog;
 mod custom_parts;
+mod dye;
 mod itembox;
 mod keyboard;
 mod palico;
+mod preview_camera;
 mod sets;
+mod slots;
 mod smithy;
 mod storage;
 
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use forge::patch::Patch;
 use log::{error, info};
 
 const UPDATE: u32 = 0x28_61f0;
 const REQUEST_MODEL: u32 = 0x28_99fc;
 const RENDER_PART: u32 = 0x28_799c;
+const RESET_PART_DISPLAY: u32 = 0x28_a30c;
+const EQUIPMENT_ENTRY: u32 = 0x13_c208;
 const RENDER_PALICO_PART: u32 = 0x28_3bb8;
 const EQUIPMENT_TABLES: u32 = 0x185_6b18;
 const PALETTE_COLOR: u32 = 0x13_f670;
 const MATERIAL_COLOR: u32 = 0x53_ae0c;
 const BARE_PART: u32 = 0x28_9f5c;
-const DRAW_MODEL: u32 = 0x89_4ff0;
+const DRAW_PLAYER_PART: u32 = 0x30_3c0c;
+const PART_DRAW_SLOTS: [u32; 2] = [0x175_1ee0 + 12 * 4, 0x175_2088 + 12 * 4];
 const DRAW_SHADOW: u32 = 0x51_bed0;
 const PLAYER_MANAGER: u32 = 0x188_5b58;
 const UI_MANAGER: u32 = 0x189_9458;
@@ -38,6 +45,8 @@ const BARE_FLAGS: u32 = 9312;
 const EQUIP_FLAGS: u32 = 9344;
 const PART_LOAD_STATE: u32 = 4984;
 const PART_MODEL: u32 = 4992;
+const PART_DISPLAY_MODE: u32 = 5056;
+const DEFAULT_DYE_FLAGS: u32 = 1286;
 const MAIN_WEAPON: u32 = 7;
 const SUB_WEAPON: u32 = 8;
 const INSECT_GLAIVE: u8 = 13;
@@ -54,9 +63,8 @@ const EMPTY_LOOK: u16 = u16::MAX;
 static BASE: AtomicU32 = AtomicU32::new(0);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_OWNER: AtomicU32 = AtomicU32::new(0);
+static PREVIEW_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 static PENDING: AtomicU32 = AtomicU32::new(0);
-static CHOICES: [AtomicU16; CATEGORY_COUNT] = [const { AtomicU16::new(STOCK) }; CATEGORY_COUNT];
-static WEAPON_VISIBILITY: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -86,6 +94,8 @@ impl Visibility {
 #[derive(Clone, Copy)]
 struct Hunter {
     address: u32,
+    dye_equip: u32,
+    slot: usize,
     weapon: u8,
     gender: u8,
     in_town: bool,
@@ -124,10 +134,10 @@ fn hunter(expected: Option<u32>) -> Option<Hunter> {
     if mode > 1 {
         return None;
     }
-    equipped_hunter(address, mode == 1)
+    equipped_hunter(address, mode == 1, slots::current()?)
 }
 
-fn equipped_hunter(address: u32, in_town: bool) -> Option<Hunter> {
+fn equipped_hunter(address: u32, in_town: bool, slot: usize) -> Option<Hunter> {
     let equip = word(address + PLAYER_EQUIP);
     if equip == 0 {
         return None;
@@ -139,6 +149,8 @@ fn equipped_hunter(address: u32, in_town: bool) -> Option<Hunter> {
     }
     Some(Hunter {
         address,
+        dye_equip: equip,
+        slot,
         weapon,
         gender,
         in_town,
@@ -167,11 +179,15 @@ fn save_select_hunter(player: u32) -> Option<Hunter> {
     if viewer == 0 || word(viewer + 36) != 2 || word(viewer + 40) != 8 {
         return None;
     }
-    equipped_hunter(player, false)
+    let mut hunter = equipped_hunter(player, false, slots::viewed(title)?)?;
+    // The title keeps the saved dye flags on its equipment copy. The viewer's
+    // runtime equipment has the resolved colors but clears the default flags.
+    hunter.dye_equip = title + 116;
+    Some(hunter)
 }
 
 fn selected(category: usize) -> u16 {
-    CHOICES[category].load(Relaxed)
+    slots::current().map_or(STOCK, |slot| storage::selected(slot, category))
 }
 
 fn refresh_category(category: usize) {
@@ -187,6 +203,7 @@ fn refresh_category(category: usize) {
 
 fn preview_model(hunter: Hunter, category: usize, model: u16) {
     PREVIEW_OWNER.store(hunter.address, Relaxed);
+    PREVIEW_SLOT.store(hunter.slot as u32, Relaxed);
     let choice = ((category as u32 + 1) << 16) | u32::from(model);
     if PREVIEW.swap(choice, Relaxed) != choice {
         refresh_category(category);
@@ -200,26 +217,6 @@ fn clear_preview() {
         if previous as u16 != selected(category) {
             refresh_category(category);
         }
-    }
-}
-
-fn replace_choices(choices: &[u16; CATEGORY_COUNT], refresh: bool) {
-    let weapon = hunter(None).map(|h| usize::from(h.weapon));
-    let mut mask = 0;
-    for (category, &model) in choices.iter().enumerate() {
-        if CHOICES[category].swap(model, Relaxed) == model {
-            continue;
-        }
-        if category >= 15 {
-            mask |= 1 << (category - 14);
-        } else if Some(category) == weapon
-            || (category == KINSECT && weapon == Some(usize::from(INSECT_GLAIVE)))
-        {
-            mask |= 1;
-        }
-    }
-    if refresh {
-        PENDING.fetch_or(mask, Relaxed);
     }
 }
 
@@ -239,13 +236,14 @@ fn rendered_hunter(player: u32) -> Option<Hunter> {
 }
 
 fn rendered_selection(hunter: Hunter, category: usize) -> u16 {
-    preview_selection(hunter, category).unwrap_or_else(|| selected(category))
+    preview_selection(hunter, category).unwrap_or_else(|| storage::selected(hunter.slot, category))
 }
 
 fn preview_selection(hunter: Hunter, category: usize) -> Option<u16> {
     let preview = PREVIEW.load(Relaxed);
     (hunter.in_town
         && PREVIEW_OWNER.load(Relaxed) == hunter.address
+        && PREVIEW_SLOT.load(Relaxed) == hunter.slot as u32
         && preview >> 16 == category as u32 + 1)
         .then_some(preview as u16)
 }
@@ -357,6 +355,8 @@ fn render_part(player: u32, part: u32, arg: u32) -> u32 {
     if let Some(hunter) = rendered_hunter(player)
         && let Some(category) = model_category(part, hunter.weapon)
         && category != KINSECT
+        // The native renderer has already applied the chosen pigment or animated dye.
+        && (part > 4 || byte(hunter.dye_equip + DEFAULT_DYE_FLAGS) & (1 << part) != 0)
         && let Some((model, palette)) = catalog::appearance_color(
             category,
             rendered_selection(hunter, category),
@@ -364,6 +364,41 @@ fn render_part(player: u32, part: u32, arg: u32) -> u32 {
         )
     {
         apply_palette(player, part, model, palette);
+    }
+    result
+}
+
+#[forge::hook(offset = 0x28_a30c)]
+fn reset_part_display(player: u32) -> u32 {
+    let result = original!(player);
+    let Some(hunter) = rendered_hunter(player) else {
+        return result;
+    };
+    let base = BASE.load(Relaxed);
+    let tables = word(base + EQUIPMENT_TABLES);
+    if tables == 0 {
+        return result;
+    }
+    let lookup: extern "C" fn(u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(base + EQUIPMENT_ENTRY) };
+    // GU initializes display modes on these three hunter parts. Its update
+    // then chooses the visible meshes for the current pose, including fists.
+    for (part, category) in [(0, 16), (1, 17), (4, 15)] {
+        let selection = rendered_selection(hunter, category);
+        let Some((model, series)) = catalog::armor_display(category, selection, hunter.gender)
+        else {
+            continue;
+        };
+        let object = word(player + MODEL_PARTS + part * 4);
+        if object == 0 || word(object + PART_MODEL) != u32::from(model) {
+            continue;
+        }
+        let entry = lookup(tables, category as u32 - 14, u32::from(series));
+        if entry != 0 {
+            let display: extern "C" fn(u32) -> u32 =
+                unsafe { core::mem::transmute(word(word(entry) + 108)) };
+            smithy::put8(object + PART_DISPLAY_MODE, display(entry) as u8);
+        }
     }
     result
 }
@@ -395,14 +430,14 @@ fn hidden_weapon(object: u32) -> bool {
             || (hunter.weapon != INSECT_GLAIVE
                 && word(player + MODEL_PARTS + 4 * SUB_WEAPON) == object))
             && preview_selection(hunter, weapon).is_none()
-            && hide_selected_weapon(player, visibility(weapon));
+            && hide_selected_weapon(player, storage::visibility(hunter.slot, weapon));
     }
     palico::selection_for(player, MAIN_WEAPON).is_some_and(|(_, choice)| choice == EMPTY_LOOK)
         && word(player + MODEL_PARTS + 4 * MAIN_WEAPON) == object
 }
 
 fn visibility(weapon: usize) -> Visibility {
-    Visibility::at(WEAPON_VISIBILITY.load(Relaxed), weapon)
+    slots::current().map_or(Visibility::Shown, |slot| storage::visibility(slot, weapon))
 }
 
 fn hide_selected_weapon(player: u32, visibility: Visibility) -> bool {
@@ -415,12 +450,25 @@ fn hide_selected_weapon(player: u32, visibility: Visibility) -> bool {
     }
 }
 
-#[forge::hook(offset = 0x89_4ff0)]
-fn draw_model(object: u32, view: u32) -> u32 {
+extern "C" fn draw_player_part(object: u32, view: u32) -> u32 {
     if hidden_weapon(object) {
         0
     } else {
-        original!(object, view)
+        let draw: extern "C" fn(u32, u32) -> u32 =
+            unsafe { core::mem::transmute(BASE.load(Relaxed) + DRAW_PLAYER_PART) };
+        draw(object, view)
+    }
+}
+
+fn install_part_draw(base: u32) {
+    let entry = (draw_player_part as *const () as u32).to_le_bytes();
+    let patches = PART_DRAW_SLOTS.map(|slot| Patch::new(base + slot, &entry, true));
+    if patches.iter().all(Patch::enabled) {
+        // Keep the two vtable entries patched until game exit. The native draw
+        // method still calls the shared renderer, where PostFX installs its hook.
+        core::mem::forget(patches);
+    } else {
+        error!("[free_transmog] player part draw entry could not be installed");
     }
 }
 
@@ -468,15 +516,23 @@ fn main() {
         || word(base + REQUEST_MODEL + 4) != 0xe1a0_5001
         || word(base + RENDER_PART) != 0xe92d_48f0
         || word(base + RENDER_PART + 4) != 0xe24d_d008
+        || word(base + RESET_PART_DISPLAY) != 0xe92d_4ff0
+        || word(base + RESET_PART_DISPLAY + 4) != 0xe24d_d00c
+        || word(base + EQUIPMENT_ENTRY) != 0xe92d_4070
         || word(base + RENDER_PALICO_PART) != 0xe92d_41f0
         || word(base + RENDER_PALICO_PART + 4) != 0xe24d_d008
         || word(base + PALETTE_COLOR) != 0xe92d_4830
         || word(base + MATERIAL_COLOR) != 0xe92d_4bf0
         || word(base + BARE_PART) != 0xe92d_4830
-        || word(base + DRAW_MODEL) != 0xe92d_4ff0
+        || word(base + DRAW_PLAYER_PART) != 0xea08_d864
+        || PART_DRAW_SLOTS
+            .iter()
+            .any(|&slot| word(base + slot) != base + DRAW_PLAYER_PART)
         || word(base + DRAW_SHADOW) != 0xe92d_4ff0
         || !smithy::compatible(base)
         || !itembox::compatible(base)
+        || !dye::compatible(base)
+        || !slots::compatible(base)
     {
         error!("[free_transmog] unsupported or modified equipment model functions");
         return;
@@ -484,15 +540,16 @@ fn main() {
     BASE.store(base, Relaxed);
     catalog::load_optional_models();
     custom_parts::install(base);
+    preview_camera::install(base);
+    slots::install(base);
     forge::install_hook!(base, request_model);
     forge::install_hook!(base, render_part);
+    forge::install_hook!(base, reset_part_display);
     forge::install_hook!(base, render_palico_part);
-    forge::install_hook!(base, draw_model);
+    install_part_draw(base);
     forge::install_hook!(base, draw_shadow);
     forge::install_hook!(base, update_equipment);
     smithy::install(base);
     itembox::install(base);
-    storage::load(false);
-    palico::load();
     info!("[free_transmog] native smithy and item box appearance hooks ready");
 }

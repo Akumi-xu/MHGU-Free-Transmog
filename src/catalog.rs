@@ -199,3 +199,8 @@ pub(crate) fn appearance_color(category: usize, choice: u16, gender: u8) -> Opti
     let entry = appearance_for_selection(category, choice, Some(gender))?;
     Some((entry.model, entry.palettes[usize::from(gender)]))
 }
+
+pub(crate) fn armor_display(category: usize, choice: u16, gender: u8) -> Option<(u16, u16)> {
+    let entry = appearance_for_selection(category, choice, Some(gender))?;
+    Some((entry.model, entry.series & !VARIANT))
+}

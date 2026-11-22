@@ -1,6 +1,6 @@
 use core::{ffi::CStr, ptr::addr_of_mut, sync::atomic::Ordering::Relaxed};
 
-use crate::{BASE, byte, hunter, smithy as appearance, word};
+use crate::{BASE, byte, dye, hunter, smithy as appearance, word};
 
 const UPDATE: u32 = 0x71_3db8;
 const CLOSE: u32 = 0x71_3cc4;
@@ -136,6 +136,14 @@ fn restore_root(menu: BoxMenu) {
 
 #[forge::hook(offset = 0x71_3db8)]
 fn item_box_update(ui: u32) -> u32 {
+    if dye::is_carrier(ui) {
+        if dye::carrier_ready(ui) {
+            return 0;
+        }
+        let result = original!(ui);
+        dye::initialize_carrier(ui);
+        return result;
+    }
     let hunter = hunter(None).filter(|h| h.in_town && h.weapon < 15);
     let menu = context();
     if menu.owner == ui && word(ui + BOX_STATE) == 1 {
@@ -197,7 +205,11 @@ fn item_box_help(ui: u32, sub_menu: u32) -> u32 {
 fn draw_left_menu(panel: u32) -> u32 {
     let result = original!(panel);
     let menu = context();
-    if panel != menu.panel || menu.owner == 0 || word(menu.owner + BOX_STATE) != 1 {
+    if panel != menu.panel
+        || menu.owner == 0
+        || word(menu.owner + BOX_STATE) != 1
+        || appearance::box_dye_active(menu.owner)
+    {
         return result;
     }
     let selector = menu.owner + SELECTOR;

@@ -4,8 +4,9 @@ use core::{ffi::CStr, ptr::addr_of_mut};
 use log::info;
 
 use crate::{
-    BASE, EMPTY_LOOK, Hunter, STOCK, Visibility, WEAPON_COUNT, byte, catalog, clear_preview,
-    hunter, keyboard, palico, preview_model, selected, sets, storage, visibility, word,
+    BASE, EMPTY_LOOK, Hunter, STOCK, Visibility, WEAPON_COUNT, byte, catalog, clear_preview, dye,
+    hunter, keyboard, palico, preview_camera, preview_model, selected, sets, storage, visibility,
+    word,
 };
 
 const SMITH_UPDATE: u32 = 0x6f_1ae8;
@@ -61,6 +62,7 @@ const PARTS: [(&CStr, &CStr); 9] = [
 const PALICO_ROW: usize = 6;
 const SETS_ROW: usize = 7;
 const KINSECT_ROW: usize = 8;
+const DYE_LABEL: (&CStr, &CStr) = (c"防具上色", c"Armor Pigment");
 const APPLY_SET: (&CStr, &CStr) = (c"应用组合", c"Apply Set");
 const SAVE_SET: (&CStr, &CStr) = (c"保存当前幻化", c"Save Current Appearance");
 
@@ -73,6 +75,7 @@ enum Screen {
     SetActions,
     Appearances(Target),
     WeaponHide(Target),
+    Dye,
     Confirm(Action),
 }
 
@@ -183,6 +186,7 @@ struct Menu {
     models: Vec<catalog::MenuAppearance>,
     query: String,
     keyboard: u32,
+    dye_parent_panels: u8,
     skip_preview: Option<usize>,
     status: Option<CString>,
     status_index: u32,
@@ -207,6 +211,7 @@ static mut MENU: Menu = Menu {
     models: Vec::new(),
     query: String::new(),
     keyboard: 0,
+    dye_parent_panels: 0,
     skip_preview: None,
     status: None,
     status_index: 72,
@@ -334,6 +339,7 @@ impl Menu {
         }
         self.part_row = 0;
         self.cat_row = 0;
+        preview_camera::open(h.address, layout == Layout::ItemBox);
         self.parts();
         info!(
             "[free_transmog] opened native {} appearance menu",
@@ -359,23 +365,45 @@ impl Menu {
         }
     }
 
-    fn part_count(&self) -> usize {
+    fn appearance_part_count(&self) -> usize {
         KINSECT_ROW
             + usize::from(
                 hunter(Some(self.player)).is_some_and(|h| h.weapon == crate::INSECT_GLAIVE),
             )
     }
 
+    fn part_count(&self) -> usize {
+        self.appearance_part_count() + 1
+    }
+
     fn parts(&mut self) {
         self.screen = Screen::Parts;
         self.heading = None;
         self.setup_page(self.part_count(), usize::from(self.part_row));
+        self.parts_heading();
         self.draw();
         help(
             63,
             self.chinese,
-            (c"选择要幻化的装备部位。", c"Choose an equipment slot."),
+            (
+                c"选择装备部位。左右翻页，右摇杆旋转预览。",
+                c"Choose a slot. Left/Right changes page, right stick rotates preview.",
+            ),
         );
+    }
+
+    fn parts_heading(&mut self) {
+        let selector = self.owner + self.layout.selector();
+        let pages = short(selector + 18);
+        if self.layout == Layout::ItemBox && pages > 1 {
+            let page = short(selector + 16) + 1;
+            let title = if self.chinese {
+                "自由幻化"
+            } else {
+                "Equipment Appearance"
+            };
+            self.heading = CString::new(format!("{title} {page}/{pages}")).ok();
+        }
     }
 
     fn cats(&mut self) {
@@ -632,9 +660,13 @@ impl Menu {
 
     fn label(&self, index: usize) -> Option<&CStr> {
         match self.screen {
-            Screen::Parts => PARTS[..self.part_count()]
+            Screen::Parts if index == self.appearance_part_count() => {
+                Some(localized(self.chinese, DYE_LABEL))
+            }
+            Screen::Parts => PARTS[..self.appearance_part_count()]
                 .get(index)
                 .map(|&pair| localized(self.chinese, pair)),
+            Screen::Dye => None,
             Screen::Cats => self.cats.get(index).map(|cat| cat.name.as_c_str()),
             Screen::CatParts => PARTS[..palico::PART_COUNT]
                 .get(index)
@@ -693,14 +725,36 @@ impl Menu {
     }
 
     fn discard(&mut self) {
+        if self.screen == Screen::Dye && self.layout == Layout::Smithy {
+            dye::close_carrier(self.owner, 0);
+        }
         self.owner = 0;
         self.keyboard = 0;
         self.sets = None;
+        preview_camera::close();
         clear_previews();
     }
 
-    fn tick(&mut self, h: Hunter, pressed: u32, repeat: u32) {
+    fn tick(&mut self, h: Hunter, pressed: u32, mut repeat: u32) {
         let ui = self.owner;
+        let rotating = self.keyboard == 0 && preview_camera::rotate(h.address);
+        if rotating {
+            // The right stick also emits legacy directional input on Recomp.
+            repeat &= !0xa0;
+        }
+        if self.screen == Screen::Dye {
+            let active = match self.layout {
+                Layout::ItemBox => dye::update(ui, rotating),
+                Layout::Smithy => dye::update_carrier(rotating),
+            };
+            if !active {
+                if self.layout == Layout::Smithy {
+                    dye::close_carrier(ui, self.dye_parent_panels);
+                }
+                self.parts();
+            }
+            return;
+        }
         if self.screen == Screen::SetActions && self.keyboard != 0 {
             if let Some(result) = keyboard::result(self.keyboard) {
                 self.keyboard = 0;
@@ -779,6 +833,7 @@ impl Menu {
             play_sound(2);
             match self.screen {
                 Screen::Parts => self.restore(),
+                Screen::Dye => unreachable!(),
                 Screen::Cats => self.parts(),
                 Screen::CatParts => self.cats(),
                 Screen::Sets => self.parts(),
@@ -801,6 +856,9 @@ impl Menu {
         let selector = ui + self.layout.selector();
         if pressed & CONFIRM == 0 && move_cursor(selector, repeat) != 0 {
             self.skip_preview = None;
+            if self.screen == Screen::Parts {
+                self.parts_heading();
+            }
             self.draw();
             if let Screen::Appearances(target) = self.screen {
                 self.appearance_help(target);
@@ -860,11 +918,26 @@ impl Menu {
                     );
                     return;
                 }
-                palico::load();
+                palico::load_for(h.slot);
                 self.part_row = row as u8;
                 self.cat_row = self.cat_row.min(self.cats.len() - 1);
                 play_sound(1);
                 self.cats();
+            }
+            Screen::Parts if pressed & CONFIRM != 0 && row == self.appearance_part_count() => {
+                self.part_row = row as u8;
+                match self.layout {
+                    Layout::ItemBox => dye::open(ui),
+                    Layout::Smithy => {
+                        let Some(panels) = dye::open_for_smithy(ui) else {
+                            play_sound(3);
+                            return;
+                        };
+                        self.dye_parent_panels = panels;
+                    }
+                }
+                self.screen = Screen::Dye;
+                play_sound(1);
             }
             Screen::Parts if pressed & CONFIRM != 0 && row < self.part_count() => {
                 let category = if row == KINSECT_ROW {
@@ -917,6 +990,7 @@ impl Menu {
                     }
                 };
                 if pressed & CONFIRM != 0 {
+                    target.preview(h, model);
                     self.confirm(Action::Look {
                         target,
                         selection: model,
@@ -949,7 +1023,7 @@ impl Menu {
 }
 
 pub(crate) fn open_box(ui: u32, h: Hunter, chinese: bool) {
-    storage::load(true);
+    storage::load_current();
     let menu = unsafe { &mut *addr_of_mut!(MENU) };
     menu.open(ui, h, Layout::ItemBox, chinese);
 }
@@ -971,6 +1045,11 @@ pub(crate) fn box_labels(ui: u32, first: usize) -> Option<[Option<&'static CStr>
     let menu = unsafe { &*core::ptr::addr_of!(MENU) };
     (menu.owner == ui && menu.layout == Layout::ItemBox)
         .then(|| core::array::from_fn(|row| menu.label(first + row)))
+}
+
+pub(crate) fn box_dye_active(ui: u32) -> bool {
+    let menu = unsafe { &*core::ptr::addr_of!(MENU) };
+    menu.owner == ui && menu.layout == Layout::ItemBox && menu.screen == Screen::Dye
 }
 
 pub(crate) fn box_heading(ui: u32) -> Option<&'static CStr> {
@@ -1007,7 +1086,7 @@ fn smith_update(ui: u32) -> u32 {
         if state == 1 && top_row == 4 && pressed & CONFIRM != 0 {
             if let Some(h) = local {
                 play_sound(1);
-                storage::load(true);
+                storage::load_current();
                 menu.open(ui, h, Layout::Smithy, chinese_smithy(ui));
                 return 0;
             }

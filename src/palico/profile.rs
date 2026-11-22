@@ -4,9 +4,10 @@ use forge::os::sync::{Mutex, OnceLock, ScopedLock};
 use log::info;
 
 use super::{Key, PART_COUNT, category, refresh};
-use crate::{STOCK, catalog, storage};
+use crate::{STOCK, catalog, slots, storage};
 
-const PATHS: [&CStr; 2] = [
+const STEM: &str = "palico_transmog";
+const LEGACY: [&CStr; 2] = [
     c"savedata:/palico_transmog.a",
     c"savedata:/palico_transmog.b",
 ];
@@ -18,7 +19,7 @@ type Choices = BTreeMap<Key, [u16; PART_COUNT]>;
 
 struct Profiles {
     mutex: Mutex,
-    data: UnsafeCell<Option<(u32, Choices)>>,
+    data: UnsafeCell<[Option<(u32, Choices)>; slots::COUNT]>,
 }
 
 // Only the entry point and menu callbacks load or save. The model hook shares
@@ -28,13 +29,13 @@ unsafe impl Send for Profiles {}
 
 static PROFILES: OnceLock<Profiles> = OnceLock::new();
 
-fn with_profiles<T>(f: impl FnOnce(&mut Option<(u32, Choices)>) -> T) -> T {
+fn with_profile<T>(slot: usize, f: impl FnOnce(&mut Option<(u32, Choices)>) -> T) -> T {
     let profiles = PROFILES.get_or_init(|| Profiles {
         mutex: Mutex::new(),
-        data: UnsafeCell::new(None),
+        data: UnsafeCell::new(core::array::from_fn(|_| None)),
     });
     let _lock = ScopedLock::new(&profiles.mutex);
-    f(unsafe { &mut *profiles.data.get() })
+    f(unsafe { &mut (*profiles.data.get())[slot] })
 }
 
 fn read(path: &CStr, buffer: &mut [u8]) -> Option<(u32, Choices)> {
@@ -66,30 +67,43 @@ fn read(path: &CStr, buffer: &mut [u8]) -> Option<(u32, Choices)> {
     Some((revision, choices))
 }
 
-pub(crate) fn load() -> bool {
-    if with_profiles(|profile| profile.is_some()) {
+pub(crate) fn load_for(slot: usize) -> bool {
+    if with_profile(slot, |profile| profile.is_some()) {
         return true;
     }
     let Some(_mount) = storage::Mount::open() else {
         return false;
     };
     let mut buffer = vec![0; HEADER + MAX_ENTRIES * ENTRY + CHECKSUM];
-    let latest = PATHS
-        .into_iter()
-        .filter_map(|path| read(path, &mut buffer))
+    let latest = (0..2)
+        .filter_map(|copy| read(&slots::path(STEM, slot, copy), &mut buffer))
         .max_by_key(|(revision, _)| *revision)
+        .or_else(|| {
+            if slots::legacy(slot) {
+                LEGACY
+                    .into_iter()
+                    .filter_map(|path| read(path, &mut buffer))
+                    .max_by_key(|(revision, _)| *revision)
+            } else {
+                None
+            }
+        })
         .unwrap_or_default();
     info!(
-        "[free_transmog] loaded Palico profile {} ({} cats)",
+        "[free_transmog] loaded Palico profile {} ({} cats) in save slot {}",
         latest.0,
-        latest.1.len()
+        latest.1.len(),
+        slot + 1
     );
-    with_profiles(|profile| *profile = Some(latest));
+    with_profile(slot, |profile| *profile = Some(latest));
     true
 }
 
 pub(crate) fn selected(key: Key, slot: usize) -> u16 {
-    with_profiles(|profile| {
+    let Some(active) = slots::current() else {
+        return STOCK;
+    };
+    with_profile(active, |profile| {
         profile
             .as_ref()
             .and_then(|(_, choices)| choices.get(&key))
@@ -98,13 +112,13 @@ pub(crate) fn selected(key: Key, slot: usize) -> u16 {
 }
 
 pub(crate) fn choose(key: Key, slot: usize, model: u16) -> bool {
-    if !load() {
+    let Some(active) = slots::current().filter(|&active| load_for(active)) else {
         return false;
-    }
+    };
     if selected(key, slot) == model {
         return true;
     }
-    let Some((revision, mut choices)) = with_profiles(|profile| profile.clone()) else {
+    let Some((revision, mut choices)) = with_profile(active, |profile| profile.clone()) else {
         return false;
     };
     let new_revision = revision + 1;
@@ -129,16 +143,21 @@ pub(crate) fn choose(key: Key, slot: usize, model: u16) -> bool {
         }
     }
     data.extend_from_slice(&storage::checksum(&data).to_le_bytes());
-    let path = PATHS[(new_revision & 1) as usize];
+    let path = slots::path(STEM, active, (new_revision & 1) as usize);
     let mut check = vec![0; data.len()];
-    if !storage::write_record(path, &data)
-        || storage::read_record(path, &mut check) != Some(data.len())
+    if !storage::write_record(&path, &data)
+        || storage::read_record(&path, &mut check) != Some(data.len())
         || data != check
     {
         return false;
     }
-    with_profiles(|profile| *profile = Some((new_revision, choices)));
+    with_profile(active, |profile| *profile = Some((new_revision, choices)));
     refresh(key, slot);
-    info!("[free_transmog] saved Palico slot {} model {}", slot, model);
+    info!(
+        "[free_transmog] saved Palico part {} model {} in save slot {}",
+        slot,
+        model,
+        active + 1
+    );
     true
 }
