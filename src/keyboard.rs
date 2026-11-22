@@ -1,9 +1,8 @@
 use alloc::string::String;
 use core::{ffi::CStr, sync::atomic::Ordering::Relaxed};
 
-use crate::{BASE, byte, word};
+use crate::{BASE, UI_MANAGER, byte, word};
 
-const CHAT_MANAGER: u32 = 0x189_9458;
 const KEYBOARD_CONTEXT: u32 = 0x191_ea90;
 const BUSY: u32 = 512;
 const RESULT: u32 = 513;
@@ -12,7 +11,7 @@ const TEXT_CAPACITY: usize = 108;
 
 pub(crate) fn open(initial: &CStr) -> Option<u32> {
     let base = BASE.load(Relaxed);
-    let manager = word(base + CHAT_MANAGER);
+    let manager = word(base + UI_MANAGER);
     if manager == 0 || byte(manager + BUSY) != 0 {
         return None;
     }
@@ -30,7 +29,7 @@ pub(crate) fn open(initial: &CStr) -> Option<u32> {
 }
 
 pub(crate) fn result(manager: u32) -> Option<Option<String>> {
-    if word(BASE.load(Relaxed) + CHAT_MANAGER) != manager {
+    if word(BASE.load(Relaxed) + UI_MANAGER) != manager {
         return Some(None);
     }
     if byte(manager + BUSY) == 1 {

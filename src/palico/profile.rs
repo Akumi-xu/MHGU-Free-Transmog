@@ -55,7 +55,7 @@ fn read(path: &CStr, buffer: &mut [u8]) -> Option<(u32, Choices)> {
         let mut models = [STOCK; PART_COUNT];
         for (slot, raw) in entry[8..].chunks_exact(2).enumerate() {
             let model = u16::from_le_bytes([raw[0], raw[1]]);
-            if catalog::find(category(slot), model).is_some() {
+            if catalog::supports_model(category(slot), model, None) {
                 models[slot] = model;
             }
         }

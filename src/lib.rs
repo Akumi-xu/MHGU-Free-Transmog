@@ -15,6 +15,7 @@ use log::{error, info};
 const UPDATE: u32 = 0x28_61f0;
 const REQUEST_MODEL: u32 = 0x28_99fc;
 const PLAYER_MANAGER: u32 = 0x188_5b58;
+const UI_MANAGER: u32 = 0x189_9458;
 const SESSION: u32 = 0x188_ca48;
 const PLAYER_EQUIP: u32 = 5060;
 const PLAYER_MODE: u32 = 5064;
@@ -75,20 +76,51 @@ fn hunter(expected: Option<u32>) -> Option<Hunter> {
         return None;
     }
     let mode = word(address + PLAYER_MODE);
+    if mode > 1 {
+        return None;
+    }
+    equipped_hunter(address, mode == 1)
+}
+
+fn equipped_hunter(address: u32, in_town: bool) -> Option<Hunter> {
     let equip = word(address + PLAYER_EQUIP);
-    if mode > 1 || equip == 0 {
+    if equip == 0 {
         return None;
     }
     let gender = byte(equip + 1240);
-    if gender > 1 {
+    let weapon = byte(equip + 1236);
+    if gender > 1 || weapon >= 15 {
         return None;
     }
     Some(Hunter {
         address,
-        weapon: byte(equip + 1236),
+        weapon,
         gender,
-        in_town: mode == 1,
+        in_town,
     })
+}
+
+fn save_select_hunter(player: u32) -> Option<Hunter> {
+    if word(player + PLAYER_MODE) != 2 || byte(player + PLAYER_FLAGS) & CAT_ACTOR != 0 {
+        return None;
+    }
+    let base = BASE.load(Relaxed);
+    let players = word(base + PLAYER_MANAGER);
+    let ui = word(base + UI_MANAGER);
+    if players == 0 || word(players + 44) != player || ui == 0 {
+        return None;
+    }
+    let title = word(ui + 380);
+    if title == 0 {
+        return None;
+    }
+    let viewer = word(title + 112);
+    // The title menu uses viewer type 2 and camera preset 8 for saved characters.
+    // Character creation and the equipment fitting room also use a mode-2 actor.
+    if viewer == 0 || word(viewer + 36) != 2 || word(viewer + 40) != 8 {
+        return None;
+    }
+    equipped_hunter(player, false)
 }
 
 fn selected(category: usize) -> u16 {
@@ -193,6 +225,7 @@ fn update_equipment(player: u32) -> u32 {
 fn request_model(player: u32, part: u32, stock_model: u32) -> u32 {
     let override_id = if stock_model != u32::MAX {
         hunter(Some(player))
+            .or_else(|| save_select_hunter(player))
             .and_then(|h| {
                 let category = model_category(part, h.weapon)?;
                 let preview = PREVIEW.load(Relaxed);
@@ -204,9 +237,7 @@ fn request_model(player: u32, part: u32, stock_model: u32) -> u32 {
                 } else {
                     selected(category)
                 };
-                catalog::find(category, model)
-                    .filter(|entry| entry.visible_to(h.gender))
-                    .map(|entry| u32::from(entry.model))
+                catalog::supports_model(category, model, Some(h.gender)).then_some(u32::from(model))
             })
             .or_else(|| palico::model_for(player, part))
     } else {
@@ -229,6 +260,7 @@ fn main() {
         return;
     }
     BASE.store(base, Relaxed);
+    catalog::load_optional_models();
     forge::install_hook!(base, request_model);
     forge::install_hook!(base, update_equipment);
     smithy::install(base);

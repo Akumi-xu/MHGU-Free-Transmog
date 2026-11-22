@@ -2,7 +2,7 @@ use alloc::{ffi::CString, format, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::{
-    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, part_idle, word,
+    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, catalog, part_idle, word,
 };
 
 mod profile;
@@ -153,7 +153,8 @@ pub(crate) fn model_for(player: u32, part: u32) -> Option<u32> {
     } else {
         selected(key, slot)
     };
-    (model != STOCK).then_some(u32::from(model))
+    (model != STOCK && catalog::supports_model(category(slot), model, Some(0)))
+        .then_some(u32::from(model))
 }
 
 pub(crate) fn refresh_flags(player: u32) -> u32 {

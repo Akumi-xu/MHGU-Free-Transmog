@@ -17,7 +17,7 @@ pub(crate) struct Mount;
 
 impl Mount {
     pub(crate) fn open() -> Option<Self> {
-        savedata::mount().then_some(Self)
+        savedata::mount().then(|| Self)
     }
 }
 
@@ -67,7 +67,7 @@ fn read(path: &CStr) -> Option<(u32, [u16; CATEGORY_COUNT])> {
     let mut choices = [STOCK; CATEGORY_COUNT];
     for (index, field) in data[8..BODY_SIZE].chunks_exact(2).enumerate() {
         let model = u16::from_le_bytes([field[0], field[1]]);
-        if catalog::find(index, model).is_some() {
+        if catalog::supports_model(index, model, None) {
             choices[index] = model;
         }
     }

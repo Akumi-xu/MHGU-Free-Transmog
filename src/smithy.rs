@@ -347,35 +347,43 @@ impl Menu {
     }
 
     fn filter(&mut self, h: Hunter, target: Target, query: String) {
+        // Japanese and Chinese names can be entered with full-width Latin characters.
+        let normalized: String = query
+            .chars()
+            .map(|character| match character {
+                '\u{3000}' => ' ',
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(character as u32 - 0xfee0).unwrap(),
+                _ => character,
+            })
+            .collect();
+        let normalized = normalized.trim();
         let group = MODELS[target.category()];
         let mut matches: Vec<_> = group
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                (entry.visible_to(h.gender) && entry.matches(&query)).then_some(index)
+                (entry.visible_to(h.gender) && entry.matches(normalized)).then_some(index)
             })
             .collect();
-        if !query.is_empty() && matches.is_empty() {
+        if matches.is_empty() {
             play_sound(3);
-            help(
-                74,
-                self.chinese,
-                (
-                    c"没有匹配的外观。按 X 重新搜索。",
-                    c"No matching looks. Press X to search again.",
-                ),
-            );
-            return;
         }
         matches.sort_unstable_by_key(|&index| (group[index].order, index));
-        self.query = query;
+        self.query = if normalized.is_empty() {
+            String::new()
+        } else {
+            query
+        };
         self.models = matches;
         let current = target.selected();
         let focus = self
             .models
             .iter()
             .position(|&index| group[index].model == current)
-            .map_or(usize::from(!self.query.is_empty()), |index| index + 1);
+            .map_or(
+                usize::from(!self.query.is_empty() && !self.models.is_empty()),
+                |index| index + 1,
+            );
         self.setup_page(self.models.len() + 1, focus);
         self.draw();
         self.appearance_help(target);
@@ -418,6 +426,10 @@ impl Menu {
             Screen::CatParts => PARTS[..palico::PART_COUNT]
                 .get(index)
                 .map(|&pair| localized(self.chinese, pair)),
+            Screen::Appearances(_) if index == 0 && self.models.is_empty() => Some(localized(
+                self.chinese,
+                (c"没有匹配的外观", c"No matching looks"),
+            )),
             Screen::Appearances(_) if index == 0 => Some(localized(
                 self.chinese,
                 (c"还原装备外观", c"Restore Equipment Look"),
@@ -564,6 +576,9 @@ impl Menu {
                 self.appearances(h, Target::Cat(self.cats[self.cat_row].key, row));
             }
             Screen::Appearances(target) => {
+                if self.models.is_empty() {
+                    return;
+                }
                 let model = if row == 0 {
                     STOCK
                 } else {
