@@ -1,6 +1,6 @@
 [package]
 name = "free_transmog"
-version = "1.7.3"
+version = "1.8.1"
 edition = "2024"
 
 [lib]

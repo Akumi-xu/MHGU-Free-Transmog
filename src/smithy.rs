@@ -5,8 +5,8 @@ use log::info;
 
 use crate::{
     BASE, EMPTY_LOOK, Hunter, STOCK, Visibility, WEAPON_COUNT, byte, catalog, clear_preview, dye,
-    hunter, keyboard, palico, preview_camera, preview_model, selected, sets, storage, visibility,
-    word,
+    hunter, keyboard, native_fusion, palico, preview_camera, preview_model, selected, sets,
+    storage, visibility, word,
 };
 
 const SMITH_UPDATE: u32 = 0x6f_1ae8;
@@ -63,6 +63,7 @@ const PALICO_ROW: usize = 6;
 const SETS_ROW: usize = 7;
 const KINSECT_ROW: usize = 8;
 const DYE_LABEL: (&CStr, &CStr) = (c"防具上色", c"Armor Pigment");
+const FUSION_LABEL: (&CStr, &CStr) = (c"原生装备幻化", c"Native Equipment Fusion");
 const APPLY_SET: (&CStr, &CStr) = (c"应用组合", c"Apply Set");
 const SAVE_SET: (&CStr, &CStr) = (c"保存当前幻化", c"Save Current Appearance");
 
@@ -115,8 +116,14 @@ impl Target {
         matches!(self, Self::Hunter(category) if category < WEAPON_COUNT && category != crate::KINSECT)
     }
 
+    fn has_weapon_hide_row(self) -> bool {
+        self.is_hunter_weapon() && crate::WEAPON_HIDING.load(Relaxed)
+    }
+
     fn first_catalog_row(self) -> usize {
-        if self == Self::Hunter(crate::KINSECT) {
+        if self == Self::Hunter(crate::KINSECT)
+            || (self.is_hunter_weapon() && !self.has_weapon_hide_row())
+        {
             1
         } else {
             2
@@ -373,7 +380,18 @@ impl Menu {
     }
 
     fn part_count(&self) -> usize {
-        self.appearance_part_count() + 1
+        self.appearance_part_count()
+            + usize::from(dye::enabled())
+            + usize::from(self.has_native_fusion())
+    }
+
+    fn has_native_fusion(&self) -> bool {
+        self.layout == Layout::Smithy && native_fusion::enabled()
+    }
+
+    fn fusion_row(&self) -> Option<usize> {
+        self.has_native_fusion()
+            .then(|| self.appearance_part_count() + usize::from(dye::enabled()))
     }
 
     fn parts(&mut self) {
@@ -660,8 +678,11 @@ impl Menu {
 
     fn label(&self, index: usize) -> Option<&CStr> {
         match self.screen {
-            Screen::Parts if index == self.appearance_part_count() => {
+            Screen::Parts if dye::enabled() && index == self.appearance_part_count() => {
                 Some(localized(self.chinese, DYE_LABEL))
+            }
+            Screen::Parts if self.fusion_row() == Some(index) => {
+                Some(localized(self.chinese, FUSION_LABEL))
             }
             Screen::Parts => PARTS[..self.appearance_part_count()]
                 .get(index)
@@ -690,7 +711,7 @@ impl Menu {
                 self.chinese,
                 (c"还原装备外观", c"Restore Equipment Look"),
             )),
-            Screen::Appearances(target) if index == 1 && target.is_hunter_weapon() => {
+            Screen::Appearances(target) if index == 1 && target.has_weapon_hide_row() => {
                 Some(localized(self.chinese, (c"隐藏武器", c"Hide Weapon")))
             }
             Screen::Appearances(target) if index == 1 && target.first_catalog_row() == 2 => {
@@ -924,7 +945,21 @@ impl Menu {
                 play_sound(1);
                 self.cats();
             }
-            Screen::Parts if pressed & CONFIRM != 0 && row == self.appearance_part_count() => {
+            Screen::Parts if pressed & CONFIRM != 0 && self.fusion_row() == Some(row) => {
+                let chinese = self.chinese;
+                self.restore();
+                if native_fusion::open(ui, chinese) {
+                    play_sound(1);
+                } else {
+                    self.open(ui, h, Layout::Smithy, chinese);
+                    self.set_save_error();
+                }
+            }
+            Screen::Parts
+                if pressed & CONFIRM != 0
+                    && dye::enabled()
+                    && row == self.appearance_part_count() =>
+            {
                 self.part_row = row as u8;
                 match self.layout {
                     Layout::ItemBox => dye::open(ui),
@@ -971,7 +1006,7 @@ impl Menu {
                 self.appearances(h, Target::Cat(self.cats[self.cat_row].key, row));
             }
             Screen::Appearances(target) => {
-                if row == 1 && target.is_hunter_weapon() {
+                if row == 1 && target.has_weapon_hide_row() {
                     if pressed & CONFIRM != 0 {
                         self.weapon_hide_modes(target);
                     } else {
@@ -1069,6 +1104,9 @@ pub(crate) fn dismiss_box(ui: u32) {
 
 #[forge::hook(offset = 0x6f_1ae8)]
 fn smith_update(ui: u32) -> u32 {
+    if native_fusion::owns_parent(ui) {
+        return 0;
+    }
     let (pressed, repeat) = input();
     let local = hunter(None).filter(|h| h.in_town);
     let state = byte(ui + 4);
@@ -1111,6 +1149,7 @@ fn smith_update(ui: u32) -> u32 {
 
 #[forge::hook(offset = 0x6f_0c70)]
 fn smith_close(ui: u32) -> u32 {
+    native_fusion::close_for(ui);
     {
         let menu = unsafe { &mut *addr_of_mut!(MENU) };
         if menu.owner == ui {
@@ -1122,6 +1161,9 @@ fn smith_close(ui: u32) -> u32 {
 
 #[forge::hook(offset = 0x55_bac0)]
 fn dialog_text(manager: u32, category: u32, group: u32, index: u32) -> u32 {
+    if let Some(replacement) = native_fusion::dialog_text(category, group, index) {
+        return replacement;
+    }
     let replacement = HELP_TEXT.load(Relaxed);
     if replacement != 0 && category == 1 && group == 14 && (63..=75).contains(&index) {
         return replacement;

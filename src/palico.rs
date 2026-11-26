@@ -166,14 +166,6 @@ pub(crate) fn selection_for(player: u32, part: u32) -> Option<(usize, u16)> {
     (model != STOCK).then_some((category(slot), model))
 }
 
-pub(crate) fn rendered_category(player: u32, part: u32) -> Option<usize> {
-    let slot = MODEL_PARTS
-        .iter()
-        .position(|&draw_part| draw_part == part)?;
-    local_actor(player)?;
-    Some(category(slot))
-}
-
 pub(crate) fn refresh_flags(player: u32) -> u32 {
     if word(player + PLAYER_MODE) != 1 {
         return 0;

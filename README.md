@@ -1,17 +1,21 @@
-# MHGU 自由幻化 v1.7.3-Recomp
+# MHGU 自由幻化 v1.8.1-Recomp
 
-## 下载
+## 下载与安装
 
-- [安装包](https://github.com/Akumi-xu/MHGU-Free-Transmog/releases/download/v1.7.3-Recomp/MHGU_Free_Transmog_v1.7.3-Recomp.zip)
-- [发布说明](https://github.com/Akumi-xu/MHGU-Free-Transmog/releases/tag/v1.7.3-Recomp)
+- [安装包](https://github.com/Akumi-xu/MHGU-Free-Transmog/releases/download/v1.8.1-Recomp/MHGU_Free_Transmog_v1.8.1-Recomp.zip)
+- [发布说明](https://github.com/Akumi-xu/MHGU-Free-Transmog/releases/tag/v1.8.1-Recomp)
 
-Windows Recomp 0.18.1（Forge 2.0.0）已实测。解压后把 `MHGU_Free_Transmog` 合并到 `Windows-MHGURecomp/mods/`，重启游戏。升级可保留原有的 MHXX 补全文件。
+已实测 Windows Recomp 0.18.1（Forge 2.0.0）和 0.17.5（Forge 1.5.1）。解压后将 `MHGU_Free_Transmog` 合并到 Recomp 的 `mods/`，替换同名插件，重启游戏。已导入的 MHXX 模型可以继续使用。
 
-安装包自带插件和本地导入工具。普通外观无需额外配置。若要开启 181 个 MHXX 外观条目，使用自己的 Switch 日版 MHXX 解包目录，在安装后的 MHGU_Free_Transmog 文件夹执行下列命令，然后重启游戏。
+普通 GU 外观随插件可用。若要开启另外 181 个 MHXX 外观条目，请使用自己解包的 Switch 日版 MHXX ROMFS，在安装后的 `MHGU_Free_Transmog` 文件夹运行以下命令。
 
-    python import_mhxx_models.py PATH_TO_MHXX_ROMFS
+```powershell
+python import_mhxx_models.py PATH_TO_MHXX_ROMFS
+```
 
-参数是包含 nativeNX 的 romfs 目录。工具需要 Python 3，只复制必要的 84 个模型，并在遇到不同内容的同名文件时停止。源码仓库内的工具位于 tools/，从源码运行时请把已安装的 MHGU_Free_Transmog 文件夹作为第二个参数。
+参数为包含 `nativeNX` 的 ROMFS 目录。脚本使用 Python 3，从本地导入 84 个模型文件，结束后重启游戏。从仓库运行 `tools/import_mhxx_models.py` 时，第二个参数填写已安装的 `MHGU_Free_Transmog` 文件夹。
+
+## 使用
 
 1. 打开道具箱或与村庄加工商对话，选择 **自由幻化**。箱子的原版选项有九行时，向右翻到第二页。
 2. 进入自由幻化时会用正面全身视角预览猎人。用右摇杆左右旋转，方向键左右翻页。直接选择猎人的武器或防具部位，或者进入 **随从猫**，选中已雇用的猫，再选择武器、头部或身体。上下选外观，左右翻页。随从在场时可以预览，未出场的随从会在出现时显示已确认的外观。
@@ -25,7 +29,7 @@ Windows Recomp 0.18.1（Forge 2.0.0）已实测。解压后把 `MHGU_Free_Transm
 
 从标题菜单选择「继续游戏」时，已保存角色会显示已确认的武器和五个防具部位的幻化。旧版幻化配置可以直接沿用。在外观列表搜不到名称时，可按 X 修改关键词或按 Y 清除筛选。
 
-可选外观无需拥有对应装备，也无需合成、素材、金钱或研究解锁。猎人武器外观按当前武器种类列出，每种武器可独立保存。猎人防具可混用剑士和枪手外观，列表按当前猎人的体型显示。外观按游戏装备顺序排列。GU 原有 8,669 个具名条目，加载全部 MHXX 模型后为 8,850 个。
+自由幻化外观列表无需拥有对应装备，也无需合成、素材、金钱或研究解锁。猎人武器外观按当前武器种类列出，每种武器可独立保存。猎人防具可混用剑士和枪手外观，列表按当前猎人的体型显示。外观按游戏装备顺序排列。GU 原有 8,669 个具名条目，加载全部 MHXX 模型后为 8,850 个。
 
 在自由幻化主菜单选择 **防具上色**，用游戏原生调色板统一染色或按部位染色。可使用预设颜色、自定义调色和彩虹色。退出调色后返回自由幻化。
 
@@ -35,37 +39,33 @@ Windows Recomp 0.18.1（Forge 2.0.0）已实测。解压后把 `MHGU_Free_Transm
 
 道具箱入口适用于猎人使用的自宅、村庄与集会所道具箱。任务营地的补给箱和交纳箱使用独立的任务界面。道具箱和加工店共用外观设置。
 
-可与使用原版模型绘制入口的 PostFX CharacterLight TEST8 同时加载。Windows Recomp 0.18.1 已验证两种加载顺序。
+Windows Recomp 0.18.1 已验证本地 PostFX CharacterLight TEST1 的两种加载顺序。若其他 MOD 改写了武器隐藏或防具上色所用的入口，仅停用对应选项。详细兼容信息可在 Forge 启动日志中查看。
 
 外观配置按 Recomp 存档目录内的三个角色槽位保存。猎人外观、武器隐藏、猎虫、36 槽组合和随从猫设置均跟随各自存档。选择存档时也分别显示各角色的外观。更换实际装备后，防具仍显示对应部位的幻化，切回某种武器时会恢复该种类的设置。手动操作猎喵时，游戏显示该猎喵实际装备的外观。
 
-升级时，旧版共用配置归给游戏最近一次保存的角色，其他角色从原装外观开始。卸载时移走 MOD 文件夹，游戏将显示原装备外观。配置文件位于当前 Recomp 存档目录的 `save_0`，角色槽位对应文件名中的 `_1`、`_2`、`_3`。
+升级时，旧版共用配置归给游戏最近一次保存的角色，其他角色从原装外观开始。配置文件位于当前 Recomp 存档目录的 `save_0`，角色槽位对应文件名中的 `_1`、`_2`、`_3`。卸载前请解除用本 MOD 合成的原生幻化，再移走 MOD 文件夹。
 
-## 新增 MOD 外观
+## 原生装备幻化
 
-安装外观 MOD 后，可将使用独立模型编号的猎人武器、防具和随从装备注册到游戏里的自由幻化列表。把清单保存为任一已启用 MOD 的 `romfs/nativeNX/transmog/appearances.tsv`，用 UTF-8 编码，每列之间用一个 Tab。多个外观包的条目合并到同一份清单。重启游戏后可按名称搜索。
+在 **加工店 → 自由幻化 → 原生装备幻化 → 合成装备外观**，先选保留属性的装备，再选装备箱里的外观来源。武器须是同一种类，防具须是同一部位并适用于当前猎人的体型。两件装备都会保留，合成免费。可以在同一入口选择 **解除装备幻化** 来恢复原始外观。
 
-```tsv
-# 部位	模型编号	体型	中文名	英文名
-w07	950	mf	自订太刀	Custom Long Sword
-helm	950	f	自订头饰	Custom Helm
-cat-body	950	mf	自订猫铠甲	Custom Cat Armor
-```
+结果跟随装备写入游戏存档。若同一部位已设了自由幻化外观，先在自由幻化还原该部位，就能看到装备自身的合成外观。武器外观可在装备后查看。
 
-- 武器填写游戏武器类型 `w00` 到 `w14`（`w05` 没有外观目录）。ARC 放在 `nativeNX/arc/weapon/wNN/编号.arc`。有刀鞘、盾牌或左右两件模型的武器，ARC 内的主、副 `rModel` 按原版同类武器的顺序放置。
-- 防具部位填写 `helm`、`body`、`arm`、`wst` 或 `leg`。ARC 放在 `nativeNX/arc/player/com/m/编号/部位.arc` 或 `nativeNX/arc/player/com/f/编号/部位.arc`。体型填 `m`、`f` 或 `mf`。
-- 随从部位填写 `cat-weapon`、`cat-head` 或 `cat-body`，体型填 `mf`。ARC 放在 `nativeNX/arc/otomo/mod/编号/` 下，对应 `w.arc`、`h.arc`、`b.arc`。
-- 编号填 `1` 到 `999`，ARC 路径用三位数字。挑选同类未被原版目录或其他已启用 MOD 占用的编号。同类同编号只读第一条有效记录。英文名可省略。
-- 使用同类装备可加载的 ARC v17 和骨架。新模型及材质使用独立的资源路径，材质内的贴图引用需同步更新。修改模型内的材质名称时，也要同步更新材质表中的名称哈希。
+MOD 新增的武器或防具只要能正常穿戴、模型可加载，并已拿到装备箱，就能在原生装备箱里选择。v1.8.1 已移除通过 `appearances.tsv` 登记新模型编号的方式。旧幻化及组合内只有通过该方式登记的部位回退到实际装备外观。替换原版模型的 MOD 仍可选择对应原版装备的外观。
 
-替换原版编号的 MOD 直接通过对应原版外观选择。清单登记的外观使用独立模型编号，猎人外观可随幻化组合保存。道具箱及加工店只添加外观选项，装备的制作、面板与获取方式依原 MOD 处理。移除外观 MOD 后，模型暂用实际装备，装回后可继续使用原来的幻化记录。
+使用新增装备做原生幻化时，请保留相应的装备 MOD。移除装备 MOD 或卸载自由幻化前，请先在原入口解除合成。自由幻化卸载后，原版分离操作可能额外生成一件来源装备。
+
 
 ## 构建
 
-安装 Rustup、ARM GNU Toolchain（确保 arm-none-eabi-gcc 在 PATH）和 cargo-forge。Rust 工具链、目标配置与依赖版本见仓库内的配置。使用 ASCII 路径检出并在仓库根目录运行：
+准备 Rustup、`cargo-forge` 和 ARM GNU Toolchain，并将 `arm-none-eabi-gcc` 加入 PATH。将仓库检出到 ASCII 路径，在仓库根目录运行以下命令。
 
 ```powershell
 cargo forge build --release
 ```
 
-生成的 free_transmog.nro 放入 MHGU_Free_Transmog/romfs/nativeNX/plugins/。外观索引已包含在源码内。tools/build_catalog.py 用于从 gumod 工作区的本地 GU 1.4.0 图鉴重建索引。
+将生成的 `free_transmog.nro` 放入 `MHGU_Free_Transmog/romfs/nativeNX/plugins/`。仓库包含构建所需的外观索引与依赖锁文件。`tools/build_catalog.py` 可在 gumod 工作区从本机 GU 1.4.0 图鉴重新生成索引。
+
+## 致谢
+
+本 MOD 使用 Forge，原生装备合成的界面行为参考了 Night Edition 的说明。开发和验证使用了 Codex 协助。 [Forge](https://github.com/Lawrence-al/forge) · [Night Edition 装备合成](https://github.com/dustin4242/MHGURe-Night-Edition/blob/master/docs/features/early-armor-fusion.md)

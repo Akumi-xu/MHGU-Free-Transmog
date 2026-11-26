@@ -3,10 +3,10 @@
 extern crate alloc;
 
 mod catalog;
-mod custom_parts;
 mod dye;
 mod itembox;
 mod keyboard;
+mod native_fusion;
 mod palico;
 mod preview_camera;
 mod sets;
@@ -14,7 +14,7 @@ mod slots;
 mod smithy;
 mod storage;
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use forge::patch::Patch;
 use log::{error, info};
 
@@ -65,6 +65,7 @@ static PREVIEW: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_OWNER: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 static PENDING: AtomicU32 = AtomicU32::new(0);
+static WEAPON_HIDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -460,15 +461,25 @@ extern "C" fn draw_player_part(object: u32, view: u32) -> u32 {
     }
 }
 
-fn install_part_draw(base: u32) {
+fn install_part_draw(base: u32) -> bool {
+    if word(base + DRAW_PLAYER_PART) != 0xea08_d864
+        || word(base + DRAW_SHADOW) != 0xe92d_4ff0
+        || PART_DRAW_SLOTS
+            .iter()
+            .any(|&slot| word(base + slot) != base + DRAW_PLAYER_PART)
+    {
+        return false;
+    }
     let entry = (draw_player_part as *const () as u32).to_le_bytes();
     let patches = PART_DRAW_SLOTS.map(|slot| Patch::new(base + slot, &entry, true));
     if patches.iter().all(Patch::enabled) {
         // Keep the two vtable entries patched until game exit. The native draw
         // method still calls the shared renderer, where PostFX installs its hook.
         core::mem::forget(patches);
+        forge::install_hook!(base, draw_shadow);
+        true
     } else {
-        error!("[free_transmog] player part draw entry could not be installed");
+        false
     }
 }
 
@@ -524,14 +535,6 @@ fn main() {
         || word(base + PALETTE_COLOR) != 0xe92d_4830
         || word(base + MATERIAL_COLOR) != 0xe92d_4bf0
         || word(base + BARE_PART) != 0xe92d_4830
-        || word(base + DRAW_PLAYER_PART) != 0xea08_d864
-        || PART_DRAW_SLOTS
-            .iter()
-            .any(|&slot| word(base + slot) != base + DRAW_PLAYER_PART)
-        || word(base + DRAW_SHADOW) != 0xe92d_4ff0
-        || !smithy::compatible(base)
-        || !itembox::compatible(base)
-        || !dye::compatible(base)
         || !slots::compatible(base)
     {
         error!("[free_transmog] unsupported or modified equipment model functions");
@@ -539,17 +542,31 @@ fn main() {
     }
     BASE.store(base, Relaxed);
     catalog::load_optional_models();
-    custom_parts::install(base);
+    let box_ready = itembox::compatible(base);
+    let smith_ready = smithy::compatible(base);
+    dye::init(base, box_ready);
     preview_camera::install(base);
     slots::install(base);
     forge::install_hook!(base, request_model);
     forge::install_hook!(base, render_part);
     forge::install_hook!(base, reset_part_display);
     forge::install_hook!(base, render_palico_part);
-    install_part_draw(base);
-    forge::install_hook!(base, draw_shadow);
+    WEAPON_HIDING.store(install_part_draw(base), Relaxed);
+    if !WEAPON_HIDING.load(Relaxed) {
+        log::warn!("[free_transmog] weapon hiding disabled: renderer has changed");
+    }
     forge::install_hook!(base, update_equipment);
-    smithy::install(base);
-    itembox::install(base);
-    info!("[free_transmog] native smithy and item box appearance hooks ready");
+    if smith_ready {
+        smithy::install(base);
+        info!("[free_transmog] native smithy appearance hook ready");
+    } else {
+        log::warn!("[free_transmog] smithy appearance disabled: menu has changed");
+    }
+    native_fusion::install(base, smith_ready);
+    if box_ready {
+        itembox::install(base);
+        info!("[free_transmog] native item box appearance hook ready");
+    } else {
+        log::warn!("[free_transmog] item box appearance disabled: menu has changed");
+    }
 }

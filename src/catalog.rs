@@ -2,8 +2,6 @@ use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-pub(crate) mod custom;
-
 const STOCK_MODEL: usize = usize::MAX;
 const VARIANT: u16 = 1 << 15;
 
@@ -145,7 +143,6 @@ pub(crate) fn menu_appearances(category: usize, gender: u8, query: &str) -> Vec<
             selection: entry.selection(),
             model: entry.model,
         })
-        .chain(custom::menu_appearances(category, gender, query))
         .collect()
 }
 
@@ -184,14 +181,10 @@ fn appearance_for_selection(
 
 pub(crate) fn supports_selection(category: usize, choice: u16) -> bool {
     (choice == crate::EMPTY_LOOK && category >= crate::WEAPON_COUNT)
-        || custom::model_number(choice).is_some()
         || appearance_for_selection(category, choice, None).is_some()
 }
 
 pub(crate) fn hunter_model(category: usize, choice: u16, gender: u8) -> Option<u16> {
-    if let Some(model) = custom::model_number(choice) {
-        return custom::available(category, model, gender).then_some(model);
-    }
     appearance_for_selection(category, choice, Some(gender)).map(|entry| entry.model)
 }
 

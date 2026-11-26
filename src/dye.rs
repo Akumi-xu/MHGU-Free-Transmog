@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use crate::{BASE, UI_MANAGER, byte, smithy::put32, word};
 
@@ -19,19 +19,29 @@ const BOX_STATE: u32 = 64;
 const SMITHY_PANELS: [u32; 3] = [0, 1, 4];
 static CARRIER: AtomicU32 = AtomicU32::new(0);
 static CARRIER_READY: AtomicU32 = AtomicU32::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn compatible(base: u32) -> bool {
-    [
-        (INIT_PIGMENT, 0xe92d_4ff0),
-        (UPDATE_PIGMENT, 0xe92d_41f0),
-        (CLOSE_PIGMENT, 0xe92d_4010),
-        (OPEN_BOX, 0xe92d_4070),
-        (CLOSE_UI, 0xe92d_4070),
-        (SHOW_CHILD, 0xe92d_4010),
-        (HIDE_CHILD, 0xe92d_4010),
-    ]
-    .into_iter()
-    .all(|(offset, opcode)| word(base + offset) == opcode)
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
+pub(crate) fn init(base: u32, box_ready: bool) {
+    let compatible = box_ready
+        && [
+            (INIT_PIGMENT, 0xe92d_4ff0),
+            (UPDATE_PIGMENT, 0xe92d_41f0),
+            (CLOSE_PIGMENT, 0xe92d_4010),
+            (OPEN_BOX, 0xe92d_4070),
+            (CLOSE_UI, 0xe92d_4070),
+            (SHOW_CHILD, 0xe92d_4010),
+            (HIDE_CHILD, 0xe92d_4010),
+        ]
+        .into_iter()
+        .all(|(offset, opcode)| word(base + offset) == opcode);
+    ENABLED.store(compatible, Relaxed);
+    if !compatible {
+        log::warn!("[free_transmog] armor pigment disabled: item box or pigment menu has changed");
+    }
 }
 
 pub(crate) fn open(box_ui: u32) {
