@@ -87,6 +87,21 @@ impl Appearance {
     }
 }
 
+struct ArmorSet {
+    series: u16,
+    pieces: [u16; 5],
+    labels: (&'static CStr, &'static CStr),
+    search: &'static str,
+}
+
+impl ArmorSet {
+    fn available(&self, gender: u8) -> bool {
+        self.pieces.iter().enumerate().all(|(part, &selection)| {
+            selection == 0 || hunter_model(crate::WEAPON_COUNT + part, selection, gender).is_some()
+        })
+    }
+}
+
 include!("catalog_data.rs");
 
 static AVAILABLE: [AtomicU8; OPTIONAL_MODELS.len()] =
@@ -144,6 +159,30 @@ pub(crate) fn menu_appearances(category: usize, gender: u8, query: &str) -> Vec<
             model: entry.model,
         })
         .collect()
+}
+
+pub(crate) fn menu_armor_sets(gender: u8, query: &str) -> Vec<MenuAppearance> {
+    ARMOR_SETS
+        .iter()
+        .filter(|set| text_matches(set.search, query) && set.available(gender))
+        .map(|set| MenuAppearance {
+            labels: set.labels,
+            selection: set.series,
+            model: 0,
+        })
+        .collect()
+}
+
+pub(crate) fn armor_parts(series: u16, gender: u8) -> [Option<u16>; 5] {
+    if series == crate::STOCK {
+        return [Some(crate::STOCK); 5];
+    }
+    ARMOR_SETS
+        .iter()
+        .find(|set| set.series == series && set.available(gender))
+        .map_or([None; 5], |set| {
+            set.pieces.map(|choice| (choice != 0).then_some(choice))
+        })
 }
 
 fn entries_for_model(category: usize, model: u16) -> impl Iterator<Item = &'static Appearance> {

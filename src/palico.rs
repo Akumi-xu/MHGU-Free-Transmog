@@ -2,14 +2,16 @@ use alloc::{ffi::CString, format, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::{
-    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, part_idle, slots, word,
+    BASE, CAT_ACTOR, PLAYER_EQUIP, PLAYER_FLAGS, PLAYER_MODE, STOCK, byte, local_player, part_idle,
+    slots, word,
 };
 
 mod profile;
-pub(crate) use profile::{choose, load_for, selected};
+pub(crate) use profile::{apply, choose, current, load_for, selected};
 
 const MANAGER: u32 = 0x188_5468;
 const ACTORS: u32 = 28;
+const PROWLER_INDEX: u32 = 79_944;
 const ROSTER_ORDER: u32 = 79_950;
 const ROSTER: u32 = 80_184;
 const RECORD_SIZE: u32 = 1_376;
@@ -23,11 +25,30 @@ const FIRST_CATEGORY: usize = crate::CATEGORY_COUNT;
 
 pub(crate) type Key = u64;
 pub(crate) const PART_COUNT: usize = MODEL_PARTS.len();
+pub(crate) type Look = [u16; PART_COUNT];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Actor {
+    Companion(Key),
+    Prowler(Key),
+}
+
+impl Actor {
+    fn key(self) -> Key {
+        match self {
+            Self::Companion(key) | Self::Prowler(key) => key,
+        }
+    }
+
+    fn is_prowler(self) -> bool {
+        matches!(self, Self::Prowler(_))
+    }
+}
 
 static PREVIEW_KEY: AtomicU64 = AtomicU64::new(0);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_PROFILE: AtomicU32 = AtomicU32::new(u32::MAX);
-static PENDING: [AtomicU8; ROSTER_SIZE] = [const { AtomicU8::new(0) }; ROSTER_SIZE];
+static PENDING: [AtomicU8; ROSTER_SIZE * 2] = [const { AtomicU8::new(0) }; ROSTER_SIZE * 2];
 
 pub(crate) struct Cat {
     pub key: Key,
@@ -79,13 +100,26 @@ pub(crate) fn roster() -> Vec<Cat> {
     cats
 }
 
-fn local_actor(player: u32) -> Option<(Key, usize)> {
+fn local_actor(player: u32) -> Option<(Actor, usize)> {
     let manager = manager();
-    if manager == 0
-        || !(0..4).any(|slot| word(manager + ACTORS + 4 * slot) == player)
-        || byte(player + PLAYER_FLAGS) & AI_CAT != AI_CAT
-    {
+    if manager == 0 || player == 0 {
         return None;
+    }
+    match byte(player + PLAYER_FLAGS) & AI_CAT {
+        CAT_ACTOR if local_player() == Some(player) => {
+            let index = u32::from(byte(manager + PROWLER_INDEX));
+            if index >= ROSTER_SIZE as u32 {
+                return None;
+            }
+            let slot = usize::from(byte(manager + ROSTER_ORDER + index));
+            if slot >= ROSTER_SIZE {
+                return None;
+            }
+            let key = key(record(manager, slot));
+            return (key != 0).then_some((Actor::Prowler(key), slot));
+        }
+        AI_CAT if (0..4).any(|slot| word(manager + ACTORS + 4 * slot) == player) => {}
+        _ => return None,
     }
     let offset = word(player + PLAYER_EQUIP).checked_sub(manager + ROSTER)?;
     let slot = (offset / RECORD_SIZE) as usize;
@@ -93,56 +127,77 @@ fn local_actor(player: u32) -> Option<(Key, usize)> {
         return None;
     }
     let key = key(record(manager, slot));
-    (key != 0).then_some((key, slot))
+    (key != 0).then_some((Actor::Companion(key), slot))
 }
 
-pub(crate) fn visible_in_town(key: Key) -> bool {
+pub(crate) fn prowler_in_town(player: u32) -> Option<Actor> {
+    (word(player + PLAYER_MODE) == 1)
+        .then(|| local_actor(player))
+        .flatten()
+        .map(|(actor, _)| actor)
+        .filter(|actor| actor.is_prowler())
+}
+
+pub(crate) fn visible_in_town(actor: Actor) -> bool {
+    if actor.is_prowler() {
+        return local_player().and_then(prowler_in_town) == Some(actor);
+    }
     let manager = manager();
     manager != 0
         && (0..4).any(|slot| {
             let player = word(manager + ACTORS + 4 * slot);
             player != 0
                 && word(player + PLAYER_MODE) == 1
-                && local_actor(player).is_some_and(|(owner, _)| owner == key)
+                && local_actor(player).is_some_and(|(owner, _)| owner == actor)
         })
 }
 
-fn refresh(key_to_update: Key, slot: usize) {
+fn pending(actor: Actor, record_slot: usize) -> &'static AtomicU8 {
+    &PENDING[record_slot + usize::from(actor.is_prowler()) * ROSTER_SIZE]
+}
+
+fn refresh(actor: Actor, slot: usize) {
     let manager = manager();
     if manager != 0 {
         if let Some(record_slot) =
-            (0..ROSTER_SIZE).find(|&slot| key(record(manager, slot)) == key_to_update)
+            (0..ROSTER_SIZE).find(|&slot| key(record(manager, slot)) == actor.key())
         {
-            PENDING[record_slot].fetch_or(1 << slot, Relaxed);
+            pending(actor, record_slot).fetch_or(1 << slot, Relaxed);
         }
     }
 }
 
-pub(crate) fn preview(key: Key, slot: usize, model: u16) {
+pub(crate) fn preview(actor: Actor, slot: usize, model: u16) {
     let Some(profile) = slots::current() else {
         return;
     };
-    let choice = ((slot as u32 + 1) << 16) | u32::from(model);
+    let choice =
+        ((slot as u32 + 1) << 16) | (u32::from(actor.is_prowler()) << 31) | u32::from(model);
     if PREVIEW_PROFILE.load(Relaxed) == profile as u32
-        && PREVIEW_KEY.load(Relaxed) == key
+        && PREVIEW_KEY.load(Relaxed) == actor.key()
         && PREVIEW.load(Relaxed) == choice
     {
         return;
     }
     clear_preview();
     PREVIEW_PROFILE.store(profile as u32, Relaxed);
-    PREVIEW_KEY.store(key, Relaxed);
+    PREVIEW_KEY.store(actor.key(), Relaxed);
     PREVIEW.store(choice, Relaxed);
-    refresh(key, slot);
+    refresh(actor, slot);
 }
 
 pub(crate) fn clear_preview() {
     let choice = PREVIEW.swap(0, Relaxed);
     if choice != 0 {
         let key = PREVIEW_KEY.load(Relaxed);
-        let slot = (choice >> 16) as usize - 1;
-        if selected(key, slot) != choice as u16 {
-            refresh(key, slot);
+        let actor = if choice >> 31 != 0 {
+            Actor::Prowler(key)
+        } else {
+            Actor::Companion(key)
+        };
+        let slot = ((choice >> 16) & 0x7fff) as usize - 1;
+        if selected(actor, slot) != choice as u16 {
+            refresh(actor, slot);
         }
     }
 }
@@ -151,17 +206,18 @@ pub(crate) fn selection_for(player: u32, part: u32) -> Option<(usize, u16)> {
     let slot = MODEL_PARTS
         .iter()
         .position(|&draw_part| draw_part == part)?;
-    let (key, _) = local_actor(player)?;
+    let (actor, _) = local_actor(player)?;
     let profile = slots::current()?;
     let choice = PREVIEW.load(Relaxed);
     let model = if word(player + PLAYER_MODE) == 1
         && PREVIEW_PROFILE.load(Relaxed) == profile as u32
-        && PREVIEW_KEY.load(Relaxed) == key
-        && choice >> 16 == slot as u32 + 1
+        && PREVIEW_KEY.load(Relaxed) == actor.key()
+        && (choice >> 16) & 0x7fff == slot as u32 + 1
+        && choice >> 31 == u32::from(actor.is_prowler())
     {
         choice as u16
     } else {
-        selected(key, slot)
+        selected(actor, slot)
     };
     (model != STOCK).then_some((category(slot), model))
 }
@@ -170,10 +226,10 @@ pub(crate) fn refresh_flags(player: u32) -> u32 {
     if word(player + PLAYER_MODE) != 1 {
         return 0;
     }
-    let Some((_, record_slot)) = local_actor(player) else {
+    let Some((actor, record_slot)) = local_actor(player) else {
         return 0;
     };
-    let pending = &PENDING[record_slot];
+    let pending = pending(actor, record_slot);
     let requested = pending.load(Relaxed);
     let mut ready = 0;
     for (slot, part) in MODEL_PARTS.into_iter().enumerate() {

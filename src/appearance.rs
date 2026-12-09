@@ -1,54 +1,25 @@
 use alloc::{borrow::ToOwned, ffi::CString, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use core::{ffi::CStr, ptr::addr_of_mut};
 use log::info;
 
 use crate::{
     BASE, EMPTY_LOOK, Hunter, STOCK, Visibility, WEAPON_COUNT, byte, catalog, clear_preview, dye,
-    hunter, keyboard, native_fusion, palico, preview_camera, preview_model, selected, sets,
-    storage, visibility, word,
+    hunter, keyboard, local_player, native_fusion, palico, preview_camera, preview_model, selected,
+    sets, slots, storage, visibility, word,
 };
 
-const SMITH_UPDATE: u32 = 0x6f_1ae8;
-const SMITH_CLOSE: u32 = 0x6f_0c70;
 const DIALOG_TEXT: u32 = 0x55_bac0;
 const INPUT_MANAGER: u32 = 0x188_c670;
-const SELECTOR: u32 = 0x1f64;
-const ROWS: u32 = SELECTOR + 14;
-const PAGE: u32 = SELECTOR + 16;
-const PAGES: u32 = SELECTOR + 18;
-const TOTAL: u32 = SELECTOR + 20;
-const LIST: u32 = 0x2d14;
-const FIRST_LABEL: u32 = LIST + 8;
+pub(crate) const SELECTOR: u32 = 100;
+pub(crate) const PAGE_SIZE: usize = 8;
 pub(crate) const CONFIRM: u32 = 0x2000;
 pub(crate) const CANCEL: u32 = 0x4000;
 const SEARCH: u32 = 0x1000;
 const CLEAR_SEARCH: u32 = 0x8000;
 const RESTORE_LOOK: u32 = 0x400;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    Smithy,
-    ItemBox,
-}
-
-impl Layout {
-    const fn selector(self) -> u32 {
-        match self {
-            Self::Smithy => SELECTOR,
-            Self::ItemBox => 300,
-        }
-    }
-
-    const fn page_size(self) -> usize {
-        match self {
-            Self::Smithy => 7,
-            Self::ItemBox => 9,
-        }
-    }
-}
-
-const PARTS: [(&CStr, &CStr); 9] = [
+const PARTS: [(&CStr, &CStr); 10] = [
     (c"武器外观", c"Weapon Appearance"),
     (c"头部外观", c"Head Appearance"),
     (c"身体外观", c"Chest Appearance"),
@@ -57,15 +28,61 @@ const PARTS: [(&CStr, &CStr); 9] = [
     (c"脚部外观", c"Legs Appearance"),
     (c"随从猫", c"Palicoes"),
     (c"幻化组合", c"Appearance Sets"),
+    (c"套装幻化", c"Armor Set Appearance"),
     (c"猎虫外观", c"Kinsect Appearance"),
 ];
 const PALICO_ROW: usize = 6;
 const SETS_ROW: usize = 7;
-const KINSECT_ROW: usize = 8;
+const ARMOR_SET_ROW: usize = 8;
+const KINSECT_ROW: usize = 9;
+const PROWLER_SET_ROW: usize = 3;
+const PROWLER_PALICO_ROW: usize = 4;
 const DYE_LABEL: (&CStr, &CStr) = (c"防具上色", c"Armor Pigment");
 const FUSION_LABEL: (&CStr, &CStr) = (c"原生装备幻化", c"Native Equipment Fusion");
 const APPLY_SET: (&CStr, &CStr) = (c"应用组合", c"Apply Set");
 const SAVE_SET: (&CStr, &CStr) = (c"保存当前幻化", c"Save Current Appearance");
+const NEW_SET: (&CStr, &CStr) = (c"新建组合", c"New Preset");
+const PREVIOUS_GROUP: (&CStr, &CStr) = (c"上一组", c"Previous Group");
+const NEXT_GROUP: (&CStr, &CStr) = (c"下一组", c"Next Group");
+
+#[derive(Clone, Copy)]
+pub(crate) enum RoomPlayer {
+    Hunter(Hunter),
+    Prowler(u32, palico::Actor),
+}
+
+impl RoomPlayer {
+    fn address(self) -> u32 {
+        match self {
+            Self::Hunter(hunter) => hunter.address,
+            Self::Prowler(player, _) => player,
+        }
+    }
+
+    fn prowler(self) -> Option<palico::Actor> {
+        match self {
+            Self::Hunter(_) => None,
+            Self::Prowler(_, cat) => Some(cat),
+        }
+    }
+
+    fn gender(self) -> u8 {
+        match self {
+            Self::Hunter(hunter) => hunter.gender,
+            Self::Prowler(..) => 0,
+        }
+    }
+}
+
+pub(crate) fn room_player() -> Option<RoomPlayer> {
+    if let Some(hunter) = hunter(None).filter(|h| h.in_town) {
+        return Some(RoomPlayer::Hunter(hunter));
+    }
+    let player = local_player()?;
+    let cat = palico::prowler_in_town(player)?;
+    slots::current()?;
+    Some(RoomPlayer::Prowler(player, cat))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -101,17 +118,11 @@ const WEAPON_HIDE_MODES: [(&CStr, &CStr); 3] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Hunter(usize),
-    Cat(palico::Key, usize),
+    ArmorSet,
+    Cat(palico::Actor, usize),
 }
 
 impl Target {
-    fn category(self) -> usize {
-        match self {
-            Self::Hunter(category) => category,
-            Self::Cat(_, slot) => palico::category(slot),
-        }
-    }
-
     fn is_hunter_weapon(self) -> bool {
         matches!(self, Self::Hunter(category) if category < WEAPON_COUNT && category != crate::KINSECT)
     }
@@ -122,6 +133,7 @@ impl Target {
 
     fn first_catalog_row(self) -> usize {
         if self == Self::Hunter(crate::KINSECT)
+            || self == Self::ArmorSet
             || (self.is_hunter_weapon() && !self.has_weapon_hide_row())
         {
             1
@@ -135,6 +147,7 @@ impl Target {
             Self::Hunter(crate::KINSECT) => KINSECT_ROW,
             Self::Hunter(category) if category >= 15 => category - 14,
             Self::Hunter(_) => 0,
+            Self::ArmorSet => ARMOR_SET_ROW,
             Self::Cat(_, slot) => slot,
         };
         localized(chinese, PARTS[row])
@@ -143,31 +156,44 @@ impl Target {
     fn selected(self) -> u16 {
         match self {
             Self::Hunter(category) => selected(category),
+            Self::ArmorSet => STOCK,
             Self::Cat(key, slot) => palico::selected(key, slot),
         }
     }
 
-    fn choose(self, model: u16) -> bool {
+    fn choose(self, model: u16, gender: u8) -> bool {
         match self {
             Self::Hunter(category) => storage::choose(category, model),
+            Self::ArmorSet => storage::choose_armor_set(catalog::armor_parts(model, gender)),
             Self::Cat(key, slot) => palico::choose(key, slot, model),
         }
     }
 
     fn can_preview(self) -> bool {
         match self {
-            Self::Hunter(_) => true,
+            Self::Hunter(_) | Self::ArmorSet => true,
             Self::Cat(key, _) => palico::visible_in_town(key),
         }
     }
 
-    fn preview(self, h: Hunter, model: u16) {
-        match self {
-            Self::Hunter(category) => preview_model(h, category, model),
-            Self::Cat(key, slot) if palico::visible_in_town(key) => {
-                palico::preview(key, slot, model);
+    fn preview(self, player: RoomPlayer, model: u16) {
+        match (self, player) {
+            (Self::Hunter(category), RoomPlayer::Hunter(h)) => preview_model(h, category, model),
+            (Self::ArmorSet, RoomPlayer::Hunter(h)) => {
+                crate::preview_armor_set(h, catalog::armor_parts(model, h.gender));
+            }
+            (Self::Cat(actor, slot), _) if palico::visible_in_town(actor) => {
+                palico::preview(actor, slot, model);
             }
             _ => {}
+        }
+    }
+
+    fn models(self, gender: u8, query: &str) -> Vec<catalog::MenuAppearance> {
+        match self {
+            Self::Hunter(category) => catalog::menu_appearances(category, gender, query),
+            Self::ArmorSet => catalog::menu_armor_sets(gender, query),
+            Self::Cat(_, slot) => catalog::menu_appearances(palico::category(slot), 0, query),
         }
     }
 }
@@ -179,53 +205,58 @@ fn clear_previews() {
 
 struct Menu {
     owner: u32,
-    layout: Layout,
     player: u32,
+    prowler: Option<palico::Actor>,
     chinese: bool,
     screen: Screen,
     part_row: u8,
     cat_row: usize,
     cat_part_row: usize,
-    set_row: usize,
+    set_row: Option<usize>,
     sets: Option<sets::Library>,
-    set_labels: Vec<CString>,
+    set_labels: Vec<(SetRow, CString)>,
     cats: Vec<palico::Cat>,
     models: Vec<catalog::MenuAppearance>,
     query: String,
     keyboard: u32,
-    dye_parent_panels: u8,
     skip_preview: Option<usize>,
     status: Option<CString>,
     status_index: u32,
     heading: Option<CString>,
-    original_list: [u32; 15],
     original_selector: [u32; 7],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetRow {
+    New,
+    Saved(usize),
+    Previous,
+    Next,
 }
 
 static mut MENU: Menu = Menu {
     owner: 0,
-    layout: Layout::Smithy,
     player: 0,
+    prowler: None,
     chinese: false,
     screen: Screen::Parts,
     part_row: 0,
     cat_row: 0,
     cat_part_row: 0,
-    set_row: 0,
+    set_row: None,
     sets: None,
     set_labels: Vec::new(),
     cats: Vec::new(),
     models: Vec::new(),
     query: String::new(),
     keyboard: 0,
-    dye_parent_panels: 0,
     skip_preview: None,
     status: None,
     status_index: 72,
     heading: None,
-    original_list: [0; 15],
     original_selector: [0; 7],
 };
+static HELP_READY: AtomicBool = AtomicBool::new(false);
 static HELP_TEXT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn short(address: u32) -> u16 {
@@ -244,10 +275,6 @@ pub(crate) fn put32(address: u32, value: u32) {
     unsafe { (address as *mut u32).write_volatile(value) };
 }
 
-fn row_index(ui: u32) -> usize {
-    selector_index(ui + SELECTOR)
-}
-
 pub(crate) fn selector_index(selector: u32) -> usize {
     usize::from(byte(selector + 13))
         + usize::from(byte(selector + 14)) * usize::from(short(selector + 16))
@@ -264,41 +291,6 @@ pub(crate) fn input() -> (u32, u32) {
 
 pub(crate) fn localized(chinese: bool, pair: (&'static CStr, &'static CStr)) -> &'static CStr {
     if chinese { pair.0 } else { pair.1 }
-}
-
-fn chinese_smithy(ui: u32) -> bool {
-    let label = word(ui + FIRST_LABEL);
-    if label == 0 {
-        return false;
-    }
-    let label = unsafe { CStr::from_ptr(label as *const _) };
-    label
-        .to_str()
-        .is_ok_and(|text| text.contains("生产") || text.contains("生產"))
-}
-
-fn write_label(ui: u32, row: usize, label: Option<&CStr>) {
-    let entry = ui + LIST + 4 + 8 * row as u32;
-    put32(entry, u32::from(label.is_some()));
-    put32(entry + 4, label.unwrap_or(c"").as_ptr() as u32);
-}
-
-fn install_top_row(ui: u32) {
-    if byte(ui + ROWS) != 5 {
-        put16(ui + PAGE, 0);
-    }
-    put8(ui + ROWS, 5);
-    put16(ui + PAGES, 1);
-    put16(ui + TOTAL, 5);
-    put16(ui + LIST, 9);
-    write_label(
-        ui,
-        4,
-        Some(localized(
-            chinese_smithy(ui),
-            (c"自由幻化", c"Equipment Appearance"),
-        )),
-    );
 }
 
 pub(crate) fn setup_selector(selector: u32, page_size: usize, entries: usize, focus: usize) {
@@ -323,6 +315,9 @@ pub(crate) fn help(index: u32, chinese: bool, pair: (&'static CStr, &'static CSt
 }
 
 fn help_text(index: u32, text: &CStr) {
+    if !HELP_READY.load(Relaxed) {
+        return;
+    }
     let show: extern "C" fn(u32, u32, u32, u32, u32, u32, u32) =
         unsafe { core::mem::transmute(BASE.load(Relaxed) + 0x65_e5bc) };
     HELP_TEXT.store(text.as_ptr() as u32, Relaxed);
@@ -331,48 +326,29 @@ fn help_text(index: u32, text: &CStr) {
 }
 
 impl Menu {
-    fn open(&mut self, ui: u32, h: Hunter, layout: Layout, chinese: bool) {
+    fn open(&mut self, ui: u32, player: RoomPlayer, chinese: bool) {
         self.owner = ui;
-        self.layout = layout;
-        self.player = h.address;
+        self.player = player.address();
+        self.prowler = player.prowler();
         self.chinese = chinese;
-        if layout == Layout::Smithy {
-            for (i, value) in self.original_list.iter_mut().enumerate() {
-                *value = word(ui + LIST + 4 * i as u32);
-            }
-        }
         for (i, value) in self.original_selector.iter_mut().enumerate() {
-            *value = word(ui + layout.selector() + 8 + 4 * i as u32);
+            *value = word(ui + SELECTOR + 8 + 4 * i as u32);
         }
         self.part_row = 0;
         self.cat_row = 0;
-        preview_camera::open(h.address, layout == Layout::ItemBox);
+        preview_camera::open(self.player);
         self.parts();
-        info!(
-            "[free_transmog] opened native {} appearance menu",
-            if layout == Layout::Smithy {
-                "smithy"
-            } else {
-                "item box"
-            }
-        );
+        info!("[free_transmog] opened room service appearance menu");
     }
 
     fn setup_page(&self, entries: usize, focus: usize) {
-        setup_selector(
-            self.owner + self.layout.selector(),
-            self.layout.page_size(),
-            entries,
-            focus,
-        );
-        if self.layout == Layout::Smithy {
-            // Stock text-only layout without the fixed weapon-category icons.
-            put16(self.owner + LIST, 9);
-            put16(self.owner + LIST + 2, 0);
-        }
+        setup_selector(self.owner + SELECTOR, PAGE_SIZE, entries, focus);
     }
 
     fn appearance_part_count(&self) -> usize {
+        if self.prowler.is_some() {
+            return PROWLER_PALICO_ROW + 1;
+        }
         KINSECT_ROW
             + usize::from(
                 hunter(Some(self.player)).is_some_and(|h| h.weapon == crate::INSECT_GLAIVE),
@@ -381,17 +357,21 @@ impl Menu {
 
     fn part_count(&self) -> usize {
         self.appearance_part_count()
-            + usize::from(dye::enabled())
+            + usize::from(self.has_dye())
             + usize::from(self.has_native_fusion())
     }
 
+    fn has_dye(&self) -> bool {
+        self.prowler.is_none() && dye::enabled()
+    }
+
     fn has_native_fusion(&self) -> bool {
-        self.layout == Layout::Smithy && native_fusion::enabled()
+        self.prowler.is_none() && native_fusion::enabled()
     }
 
     fn fusion_row(&self) -> Option<usize> {
         self.has_native_fusion()
-            .then(|| self.appearance_part_count() + usize::from(dye::enabled()))
+            .then(|| self.appearance_part_count() + usize::from(self.has_dye()))
     }
 
     fn parts(&mut self) {
@@ -399,7 +379,6 @@ impl Menu {
         self.heading = None;
         self.setup_page(self.part_count(), usize::from(self.part_row));
         self.parts_heading();
-        self.draw();
         help(
             63,
             self.chinese,
@@ -411,9 +390,9 @@ impl Menu {
     }
 
     fn parts_heading(&mut self) {
-        let selector = self.owner + self.layout.selector();
+        let selector = self.owner + SELECTOR;
         let pages = short(selector + 18);
-        if self.layout == Layout::ItemBox && pages > 1 {
+        if pages > 1 {
             let page = short(selector + 16) + 1;
             let title = if self.chinese {
                 "自由幻化"
@@ -428,7 +407,6 @@ impl Menu {
         self.screen = Screen::Cats;
         self.heading = None;
         self.setup_page(self.cats.len(), self.cat_row);
-        self.draw();
         help(69, self.chinese, (c"选择随从猫。", c"Choose a Palico."));
     }
 
@@ -436,7 +414,6 @@ impl Menu {
         self.screen = Screen::CatParts;
         self.heading = None;
         self.setup_page(palico::PART_COUNT, self.cat_part_row);
-        self.draw();
         help(
             63,
             self.chinese,
@@ -446,52 +423,100 @@ impl Menu {
 
     fn show_sets(&mut self) {
         let library = self.sets.as_ref().unwrap();
-        let empty = if self.chinese { "空槽" } else { "Empty" };
-        self.set_labels = (0..sets::COUNT)
-            .map(|slot| {
-                let label = library
-                    .name(slot)
-                    .and_then(|name| name.to_str().ok())
-                    .unwrap_or(empty);
-                CString::new(format!("{:02}  {label}", slot + 1)).unwrap()
-            })
-            .collect();
+        self.set_labels.clear();
+        if library.group() > 0 {
+            self.set_labels.push((
+                SetRow::Previous,
+                localized(self.chinese, PREVIOUS_GROUP).to_owned(),
+            ));
+        }
+        if library.has_next() {
+            self.set_labels
+                .push((SetRow::Next, localized(self.chinese, NEXT_GROUP).to_owned()));
+        }
+        if library.free_slot().is_some() || !library.has_next() {
+            self.set_labels
+                .push((SetRow::New, localized(self.chinese, NEW_SET).to_owned()));
+        }
+        self.set_labels.extend(library.names().map(|(slot, name)| {
+            let label = name.to_str().unwrap_or("");
+            let number = library.number(slot);
+            (
+                SetRow::Saved(slot),
+                CString::new(format!("{number:02}  {label}")).unwrap(),
+            )
+        }));
         self.screen = Screen::Sets;
-        self.heading = Some(localized(self.chinese, PARTS[SETS_ROW]).to_owned());
-        self.setup_page(sets::COUNT, self.set_row);
-        self.draw();
+        let focus = self
+            .set_row
+            .and_then(|slot| {
+                self.set_labels
+                    .iter()
+                    .position(|(action, _)| *action == SetRow::Saved(slot))
+            })
+            .unwrap_or(0);
+        self.setup_page(self.set_labels.len(), focus);
+        self.sets_heading();
         help(
             69,
             self.chinese,
             (
-                c"选择一个猎人幻化组合。",
-                c"Choose a hunter appearance set.",
+                c"选择组合或新建。左右翻页，X 跳转组号。",
+                c"Choose or create a preset. Left/Right turns pages, X jumps to a group.",
             ),
         );
+    }
+
+    fn sets_heading(&mut self) {
+        let group = self.sets.as_ref().unwrap().group() + 1;
+        let selector = self.owner + SELECTOR;
+        let page = short(selector + 16) + 1;
+        let pages = short(selector + 18).max(1);
+        let title = if self.chinese { "组合" } else { "Presets" };
+        self.heading = CString::new(format!("{title} {group} ({page}/{pages})")).ok();
     }
 
     fn show_set_actions(&mut self) {
         self.screen = Screen::SetActions;
-        self.heading = Some(self.set_labels[self.set_row].clone());
-        let saved = self.sets.as_ref().unwrap().name(self.set_row).is_some();
-        self.setup_page(if saved { 2 } else { 1 }, 0);
-        self.draw();
+        let library = self.sets.as_ref().unwrap();
+        self.heading = Some(library.name(self.set_row.unwrap()).unwrap().to_owned());
+        self.setup_page(2, 0);
         help(
             63,
             self.chinese,
             (
-                c"应用或保存猎人的武器和防具幻化。",
-                c"Apply or save the hunter's weapon and armor appearances.",
+                c"应用此组合，或用当前外观覆盖它。",
+                c"Apply this preset or replace it with the current appearance.",
             ),
         );
     }
 
-    fn appearances(&mut self, h: Hunter, target: Target) {
+    fn open_set_keyboard(&mut self) {
+        let library = self.sets.as_ref().unwrap();
+        let name = self
+            .set_row
+            .and_then(|slot| library.name(slot))
+            .unwrap_or(c"");
+        if let Some(manager) = keyboard::open(name) {
+            self.screen = Screen::SetActions;
+            self.keyboard = manager;
+            help(
+                75,
+                self.chinese,
+                (
+                    c"输入组合名称并确认保存。",
+                    c"Name the preset and confirm to save.",
+                ),
+            );
+        }
+    }
+
+    fn appearances(&mut self, h: RoomPlayer, target: Target) {
         self.screen = Screen::Appearances(target);
         self.filter(h, target, String::new());
     }
 
-    fn filter(&mut self, h: Hunter, target: Target, query: String) {
+    fn filter(&mut self, h: RoomPlayer, target: Target, query: String) {
         self.skip_preview = None;
         // Japanese and Chinese names can be entered with full-width Latin characters.
         let normalized: String = query
@@ -503,7 +528,7 @@ impl Menu {
             })
             .collect();
         let normalized = normalized.trim();
-        self.models = catalog::menu_appearances(target.category(), h.gender, normalized);
+        self.models = target.models(h.gender(), normalized);
         if self.models.is_empty() {
             play_sound(3);
         }
@@ -528,12 +553,11 @@ impl Menu {
                 |index| index + target.first_catalog_row(),
             );
         self.setup_page(self.models.len() + target.first_catalog_row(), focus);
-        self.draw();
         self.appearance_help(target);
     }
 
     fn appearance_help(&mut self, target: Target) {
-        let selector = self.owner + self.layout.selector();
+        let selector = self.owner + SELECTOR;
         let page = short(selector + 16) + 1;
         let pages = short(selector + 18).max(1);
         let part = target.part_label(self.chinese).to_str().unwrap_or("");
@@ -558,6 +582,14 @@ impl Menu {
     fn confirm(&mut self, action: Action) {
         let prompt = match action {
             Action::Look {
+                target: Target::ArmorSet,
+                selection: STOCK,
+                ..
+            } => {
+                clear_previews();
+                (c"还原所有防具部位的外观？", c"Restore all armor slots?")
+            }
+            Action::Look {
                 selection: STOCK, ..
             } => {
                 clear_previews();
@@ -570,6 +602,10 @@ impl Menu {
                 selection: EMPTY_LOOK,
                 ..
             } => (c"应用无装备外观？", c"Apply the unequipped look?"),
+            Action::Look {
+                target: Target::ArmorSet,
+                ..
+            } => (c"应用所选整套防具外观？", c"Apply the whole armor set?"),
             Action::Look { .. } => (c"应用所选外观？", c"Apply the selected appearance?"),
             Action::HideWeapon(_, Visibility::Shown) => {
                 (c"始终显示武器？", c"Always show the weapon?")
@@ -586,21 +622,19 @@ impl Menu {
         self.screen = Screen::Confirm(action);
         self.heading = Some(localized(self.chinese, prompt).to_owned());
         self.setup_page(ANSWERS.len(), 1);
-        self.draw();
         play_sound(1);
         help(66, self.chinese, prompt);
     }
 
     fn weapon_hide_modes(&mut self, target: Target) {
+        let Target::Hunter(weapon) = target else {
+            return;
+        };
         let title = (c"武器隐藏方式", c"Weapon Visibility");
         clear_previews();
         self.screen = Screen::WeaponHide(target);
         self.heading = Some(localized(self.chinese, title).to_owned());
-        self.setup_page(
-            WEAPON_HIDE_MODES.len(),
-            visibility(target.category()) as usize,
-        );
-        self.draw();
+        self.setup_page(WEAPON_HIDE_MODES.len(), visibility(weapon) as usize);
         help(66, self.chinese, title);
     }
 
@@ -608,11 +642,10 @@ impl Menu {
         self.screen = Screen::Appearances(target);
         self.skip_preview = skip_preview.then_some(row);
         self.setup_page(self.models.len() + target.first_catalog_row(), row);
-        self.draw();
         self.appearance_help(target);
     }
 
-    fn finish_confirmation(&mut self, action: Action, yes: bool) {
+    fn finish_confirmation(&mut self, player: RoomPlayer, action: Action, yes: bool) {
         clear_previews();
         let success = match action {
             Action::Look {
@@ -620,7 +653,7 @@ impl Menu {
                 selection,
                 row,
             } => {
-                let applied = yes && target.choose(selection);
+                let applied = yes && target.choose(selection, player.gender());
                 let row = if applied && selection == STOCK {
                     0
                 } else {
@@ -630,12 +663,15 @@ impl Menu {
                 applied
             }
             Action::HideWeapon(target, mode) => {
-                let applied = yes && storage::choose_visibility(target.category(), mode);
+                let Target::Hunter(weapon) = target else {
+                    unreachable!()
+                };
+                let applied = yes && storage::choose_visibility(weapon, mode);
                 self.return_to_looks(target, 1, false);
                 applied
             }
             Action::Set => {
-                let applied = yes && self.sets.as_ref().unwrap().apply(self.set_row);
+                let applied = yes && self.sets.as_ref().unwrap().apply(self.set_row.unwrap());
                 if applied {
                     self.show_sets();
                 } else {
@@ -667,18 +703,18 @@ impl Menu {
         }
     }
 
-    fn draw(&self) {
-        if self.layout == Layout::Smithy {
-            let start = usize::from(short(self.owner + PAGE)) * self.layout.page_size();
-            for row in 0..self.layout.page_size() {
-                write_label(self.owner, row, self.label(start + row));
-            }
-        }
-    }
-
     fn label(&self, index: usize) -> Option<&CStr> {
         match self.screen {
-            Screen::Parts if dye::enabled() && index == self.appearance_part_count() => {
+            Screen::Parts if self.prowler.is_some() => {
+                let part = match index {
+                    0..=2 => index,
+                    PROWLER_SET_ROW => SETS_ROW,
+                    PROWLER_PALICO_ROW => PALICO_ROW,
+                    _ => return None,
+                };
+                Some(localized(self.chinese, PARTS[part]))
+            }
+            Screen::Parts if self.has_dye() && index == self.appearance_part_count() => {
                 Some(localized(self.chinese, DYE_LABEL))
             }
             Screen::Parts if self.fusion_row() == Some(index) => {
@@ -692,12 +728,15 @@ impl Menu {
             Screen::CatParts => PARTS[..palico::PART_COUNT]
                 .get(index)
                 .map(|&pair| localized(self.chinese, pair)),
-            Screen::Sets => self.set_labels.get(index).map(CString::as_c_str),
+            Screen::Sets => self
+                .set_labels
+                .get(index)
+                .map(|(_, label)| label.as_c_str()),
             Screen::SetActions => {
-                let saved = self.sets.as_ref()?.name(self.set_row).is_some();
-                match (saved, index) {
-                    (true, 0) => Some(localized(self.chinese, APPLY_SET)),
-                    (true, 1) | (false, 0) => Some(localized(self.chinese, SAVE_SET)),
+                self.set_row?;
+                match index {
+                    0 => Some(localized(self.chinese, APPLY_SET)),
+                    1 => Some(localized(self.chinese, SAVE_SET)),
                     _ => None,
                 }
             }
@@ -707,6 +746,10 @@ impl Menu {
             Screen::WeaponHide(_) => WEAPON_HIDE_MODES
                 .get(index)
                 .map(|&pair| localized(self.chinese, pair)),
+            Screen::Appearances(Target::ArmorSet) if index == 0 => Some(localized(
+                self.chinese,
+                (c"还原全部防具外观", c"Restore All Armor Looks"),
+            )),
             Screen::Appearances(_) if index == 0 => Some(localized(
                 self.chinese,
                 (c"还原装备外观", c"Restore Equipment Look"),
@@ -726,28 +769,16 @@ impl Menu {
 
     fn restore(&mut self) {
         let ui = self.owner;
-        if self.layout == Layout::Smithy {
-            for (i, &value) in self.original_list.iter().enumerate() {
-                put32(ui + LIST + 4 * i as u32, value);
-            }
-        }
         for (i, &value) in self.original_selector.iter().enumerate() {
-            put32(ui + self.layout.selector() + 8 + 4 * i as u32, value);
+            put32(ui + SELECTOR + 8 + 4 * i as u32, value);
         }
         self.discard();
-        help(
-            66,
-            self.chinese,
-            (
-                c"选择猎人或随从猫的装备外观。",
-                c"Change your hunter or Palico equipment look.",
-            ),
-        );
+        put32(ui + 816, 9); // Refresh the native room help after returning.
     }
 
     fn discard(&mut self) {
-        if self.screen == Screen::Dye && self.layout == Layout::Smithy {
-            dye::close_carrier(self.owner, 0);
+        if self.screen == Screen::Dye {
+            dye::close_carrier(self.owner);
         }
         self.owner = 0;
         self.keyboard = 0;
@@ -756,40 +787,84 @@ impl Menu {
         clear_previews();
     }
 
-    fn tick(&mut self, h: Hunter, pressed: u32, mut repeat: u32) {
+    fn tick(&mut self, h: RoomPlayer, pressed: u32, mut repeat: u32) {
         let ui = self.owner;
-        let rotating = self.keyboard == 0 && preview_camera::rotate(h.address);
+        let rotating = self.keyboard == 0 && preview_camera::rotate(h.address());
         if rotating {
             // The right stick also emits legacy directional input on Recomp.
             repeat &= !0xa0;
         }
         if self.screen == Screen::Dye {
-            let active = match self.layout {
-                Layout::ItemBox => dye::update(ui, rotating),
-                Layout::Smithy => dye::update_carrier(rotating),
-            };
-            if !active {
-                if self.layout == Layout::Smithy {
-                    dye::close_carrier(ui, self.dye_parent_panels);
+            match dye::update_carrier(rotating) {
+                dye::State::Editing => {}
+                state => {
+                    dye::close_carrier(ui);
+                    self.parts();
+                    if matches!(state, dye::State::SaveFailed) {
+                        self.set_save_error();
+                    }
                 }
-                self.parts();
             }
             return;
+        }
+        if self.screen == Screen::Sets {
+            if self.keyboard != 0 {
+                if let Some(result) = keyboard::result(self.keyboard) {
+                    self.keyboard = 0;
+                    match result {
+                        Some(input) => {
+                            let group = input
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|number| number.checked_sub(1));
+                            if group.is_some_and(|group| self.sets.as_mut().unwrap().move_to(group))
+                            {
+                                self.set_row = None;
+                                self.show_sets();
+                            } else {
+                                self.show_sets();
+                                play_sound(3);
+                                help(
+                                    67,
+                                    self.chinese,
+                                    (c"找不到该组组合。", c"Preset group not found."),
+                                );
+                            }
+                        }
+                        None => self.show_sets(),
+                    }
+                }
+                return;
+            }
+            if pressed & SEARCH != 0 {
+                let group = self.sets.as_ref().unwrap().group() + 1;
+                let label = CString::new(format!("{group}")).unwrap();
+                if let Some(manager) = keyboard::open(&label) {
+                    self.keyboard = manager;
+                    help(
+                        75,
+                        self.chinese,
+                        (c"输入组合组号。", c"Enter the preset group number."),
+                    );
+                }
+                return;
+            }
         }
         if self.screen == Screen::SetActions && self.keyboard != 0 {
             if let Some(result) = keyboard::result(self.keyboard) {
                 self.keyboard = 0;
                 if let Some(name) = result {
+                    let library = self.sets.as_mut().unwrap();
                     let name = if name.is_empty() {
-                        format!(
-                            "{} {:02}",
-                            if self.chinese { "组合" } else { "Set" },
-                            self.set_row + 1
-                        )
+                        let number = self
+                            .set_row
+                            .map_or_else(|| library.next_number(), |slot| library.number(slot));
+                        format!("{} {number:02}", if self.chinese { "组合" } else { "Set" },)
                     } else {
                         name
                     };
-                    if self.sets.as_mut().unwrap().save(self.set_row, &name) {
+                    if let Some(slot) = library.save(self.set_row, &name) {
+                        self.set_row = Some(slot);
                         self.show_sets();
                         play_sound(1);
                         help(
@@ -798,10 +873,13 @@ impl Menu {
                             (c"已保存幻化组合。", c"Appearance set saved."),
                         );
                     } else {
+                        self.show_sets();
                         self.set_save_error();
                     }
-                } else {
+                } else if self.set_row.is_some() {
                     self.show_set_actions();
+                } else {
+                    self.show_sets();
                 }
             }
             return;
@@ -841,7 +919,7 @@ impl Menu {
                 return;
             }
             if pressed & RESTORE_LOOK != 0 {
-                let row = selector_index(ui + self.layout.selector());
+                let row = selector_index(ui + SELECTOR);
                 self.confirm(Action::Look {
                     target,
                     selection: STOCK,
@@ -859,28 +937,34 @@ impl Menu {
                 Screen::CatParts => self.cats(),
                 Screen::Sets => self.parts(),
                 Screen::SetActions => self.show_sets(),
-                Screen::Confirm(action) => self.finish_confirmation(action, false),
+                Screen::Confirm(action) => self.finish_confirmation(h, action, false),
                 Screen::WeaponHide(target) => self.return_to_looks(target, 1, false),
-                Screen::Appearances(Target::Hunter(_)) => {
+                Screen::Appearances(Target::Hunter(_) | Target::ArmorSet) => {
                     clear_previews();
                     self.parts();
                 }
-                Screen::Appearances(Target::Cat(_, _)) => {
+                Screen::Appearances(Target::Cat(actor, _)) => {
                     clear_previews();
-                    self.cat_parts();
+                    if Some(actor) == self.prowler {
+                        self.parts();
+                    } else {
+                        self.cat_parts();
+                    }
                 }
             }
             return;
         }
         let move_cursor: extern "C" fn(u32, u32) -> u32 =
             unsafe { core::mem::transmute(BASE.load(Relaxed) + 0x54_ee98) };
-        let selector = ui + self.layout.selector();
+        let selector = ui + SELECTOR;
         if pressed & CONFIRM == 0 && move_cursor(selector, repeat) != 0 {
             self.skip_preview = None;
             if self.screen == Screen::Parts {
                 self.parts_heading();
             }
-            self.draw();
+            if self.screen == Screen::Sets {
+                self.sets_heading();
+            }
             if let Screen::Appearances(target) = self.screen {
                 self.appearance_help(target);
             }
@@ -888,16 +972,28 @@ impl Menu {
         let row = selector_index(selector);
         match self.screen {
             Screen::Confirm(action) if pressed & CONFIRM != 0 => {
-                self.finish_confirmation(action, row == 0);
+                self.finish_confirmation(h, action, row == 0);
             }
             Screen::WeaponHide(target)
                 if pressed & CONFIRM != 0 && row < WEAPON_HIDE_MODES.len() =>
             {
                 self.confirm(Action::HideWeapon(target, Visibility::ALL[row]));
             }
-            Screen::Parts if pressed & CONFIRM != 0 && row == SETS_ROW => {
-                if let Some(library) = sets::Library::load() {
+            Screen::Parts
+                if pressed & CONFIRM != 0
+                    && row
+                        == if self.prowler.is_some() {
+                            PROWLER_SET_ROW
+                        } else {
+                            SETS_ROW
+                        } =>
+            {
+                let target = self
+                    .prowler
+                    .map_or(sets::Target::Hunter, sets::Target::Prowler);
+                if let Some(library) = sets::Library::load(target) {
                     self.part_row = row as u8;
+                    self.set_row = None;
                     self.sets = Some(library);
                     play_sound(1);
                     self.show_sets();
@@ -905,30 +1001,49 @@ impl Menu {
                     self.set_save_error();
                 }
             }
-            Screen::Sets if pressed & CONFIRM != 0 && row < sets::COUNT => {
-                self.set_row = row;
+            Screen::Sets if pressed & CONFIRM != 0 && row < self.set_labels.len() => {
                 play_sound(1);
-                self.show_set_actions();
-            }
-            Screen::SetActions if pressed & CONFIRM != 0 => {
-                let library = self.sets.as_ref().unwrap();
-                if row == 0 && library.name(self.set_row).is_some() {
-                    self.confirm(Action::Set);
-                } else if let Some(manager) =
-                    keyboard::open(library.name(self.set_row).unwrap_or(c""))
-                {
-                    self.keyboard = manager;
-                    help(
-                        75,
-                        self.chinese,
-                        (
-                            c"输入组合名称并确认保存。",
-                            c"Name the set and confirm to save.",
-                        ),
-                    );
+                match self.set_labels[row].0 {
+                    SetRow::New => {
+                        self.set_row = None;
+                        self.open_set_keyboard();
+                    }
+                    SetRow::Saved(slot) => {
+                        self.set_row = Some(slot);
+                        self.show_set_actions();
+                    }
+                    direction => {
+                        let library = self.sets.as_mut().unwrap();
+                        let group = if direction == SetRow::Previous {
+                            library.group() - 1
+                        } else {
+                            library.group() + 1
+                        };
+                        if library.move_to(group) {
+                            self.set_row = None;
+                            self.show_sets();
+                        } else {
+                            self.set_save_error();
+                        }
+                    }
                 }
             }
-            Screen::Parts if pressed & CONFIRM != 0 && row == PALICO_ROW => {
+            Screen::SetActions if pressed & CONFIRM != 0 => {
+                if row == 0 {
+                    self.confirm(Action::Set);
+                } else {
+                    self.open_set_keyboard();
+                }
+            }
+            Screen::Parts
+                if pressed & CONFIRM != 0
+                    && row
+                        == if self.prowler.is_some() {
+                            PROWLER_PALICO_ROW
+                        } else {
+                            PALICO_ROW
+                        } =>
+            {
                 self.cats = palico::roster();
                 if self.cats.is_empty() {
                     play_sound(3);
@@ -939,7 +1054,10 @@ impl Menu {
                     );
                     return;
                 }
-                palico::load_for(h.slot);
+                if !slots::current().is_some_and(|slot| palico::load_for(slot, false)) {
+                    self.set_save_error();
+                    return;
+                }
                 self.part_row = row as u8;
                 self.cat_row = self.cat_row.min(self.cats.len() - 1);
                 play_sound(1);
@@ -951,34 +1069,45 @@ impl Menu {
                 if native_fusion::open(ui, chinese) {
                     play_sound(1);
                 } else {
-                    self.open(ui, h, Layout::Smithy, chinese);
+                    self.open(ui, h, chinese);
                     self.set_save_error();
                 }
             }
             Screen::Parts
                 if pressed & CONFIRM != 0
-                    && dye::enabled()
+                    && self.has_dye()
                     && row == self.appearance_part_count() =>
             {
                 self.part_row = row as u8;
-                match self.layout {
-                    Layout::ItemBox => dye::open(ui),
-                    Layout::Smithy => {
-                        let Some(panels) = dye::open_for_smithy(ui) else {
-                            play_sound(3);
-                            return;
-                        };
-                        self.dye_parent_panels = panels;
-                    }
+                if !dye::open_for_room(ui) {
+                    play_sound(3);
+                    return;
                 }
                 self.screen = Screen::Dye;
                 play_sound(1);
             }
             Screen::Parts if pressed & CONFIRM != 0 && row < self.part_count() => {
+                if let RoomPlayer::Prowler(_, actor) = h {
+                    if row < palico::PART_COUNT {
+                        self.part_row = row as u8;
+                        play_sound(1);
+                        self.appearances(h, Target::Cat(actor, row));
+                    }
+                    return;
+                }
+                let RoomPlayer::Hunter(hunter) = h else {
+                    return;
+                };
+                if row == ARMOR_SET_ROW {
+                    self.part_row = row as u8;
+                    play_sound(1);
+                    self.appearances(h, Target::ArmorSet);
+                    return;
+                }
                 let category = if row == KINSECT_ROW {
                     crate::KINSECT
                 } else if row == 0 {
-                    usize::from(h.weapon)
+                    usize::from(hunter.weapon)
                 } else {
                     14 + row
                 };
@@ -1003,7 +1132,8 @@ impl Menu {
             Screen::CatParts if pressed & CONFIRM != 0 && row < palico::PART_COUNT => {
                 self.cat_part_row = row;
                 play_sound(1);
-                self.appearances(h, Target::Cat(self.cats[self.cat_row].key, row));
+                let cat = palico::Actor::Companion(self.cats[self.cat_row].key);
+                self.appearances(h, Target::Cat(cat, row));
             }
             Screen::Appearances(target) => {
                 if row == 1 && target.has_weapon_hide_row() {
@@ -1057,106 +1187,42 @@ impl Menu {
     }
 }
 
-pub(crate) fn open_box(ui: u32, h: Hunter, chinese: bool) {
+pub(crate) fn open_room(ui: u32, h: RoomPlayer, chinese: bool) {
     storage::load_current();
     let menu = unsafe { &mut *addr_of_mut!(MENU) };
-    menu.open(ui, h, Layout::ItemBox, chinese);
+    menu.open(ui, h, chinese);
 }
 
-pub(crate) fn update_box(ui: u32, h: Hunter, pressed: u32, repeat: u32) -> bool {
+pub(crate) fn update_room(ui: u32, h: Option<RoomPlayer>, pressed: u32, repeat: u32) -> bool {
     let menu = unsafe { &mut *addr_of_mut!(MENU) };
-    if menu.owner != ui || menu.layout != Layout::ItemBox {
+    if menu.owner != ui {
         return false;
     }
-    if menu.player != h.address {
+    if let Some(h) = h.filter(|h| h.address() == menu.player && h.prowler() == menu.prowler) {
+        menu.tick(h, pressed, repeat);
+    } else {
         menu.restore();
-        return false;
     }
-    menu.tick(h, pressed, repeat);
     true
 }
 
-pub(crate) fn box_labels(ui: u32, first: usize) -> Option<[Option<&'static CStr>; 9]> {
+pub(crate) fn room_labels(ui: u32, first: usize) -> Option<[Option<&'static CStr>; PAGE_SIZE]> {
     let menu = unsafe { &*core::ptr::addr_of!(MENU) };
-    (menu.owner == ui && menu.layout == Layout::ItemBox)
-        .then(|| core::array::from_fn(|row| menu.label(first + row)))
+    (menu.owner == ui).then(|| core::array::from_fn(|row| menu.label(first + row)))
 }
 
-pub(crate) fn box_dye_active(ui: u32) -> bool {
+pub(crate) fn room_heading(ui: u32) -> Option<&'static CStr> {
     let menu = unsafe { &*core::ptr::addr_of!(MENU) };
-    menu.owner == ui && menu.layout == Layout::ItemBox && menu.screen == Screen::Dye
+    (menu.owner == ui)
+        .then(|| menu.heading.as_deref())
+        .flatten()
 }
 
-pub(crate) fn box_heading(ui: u32) -> Option<&'static CStr> {
-    let menu = unsafe { &*core::ptr::addr_of!(MENU) };
-    if menu.owner == ui && menu.layout == Layout::ItemBox {
-        return menu.heading.as_deref();
-    }
-    None
-}
-
-pub(crate) fn dismiss_box(ui: u32) {
+pub(crate) fn dismiss_room(ui: u32) {
     let menu = unsafe { &mut *addr_of_mut!(MENU) };
-    if menu.owner == ui && menu.layout == Layout::ItemBox {
+    if menu.owner == ui {
         menu.discard();
     }
-}
-
-#[forge::hook(offset = 0x6f_1ae8)]
-fn smith_update(ui: u32) -> u32 {
-    if native_fusion::owns_parent(ui) {
-        return 0;
-    }
-    let (pressed, repeat) = input();
-    let local = hunter(None).filter(|h| h.in_town);
-    let state = byte(ui + 4);
-    let top_row = row_index(ui);
-    {
-        // The original update may call the close hook, so release this borrow before calling it.
-        let menu = unsafe { &mut *addr_of_mut!(MENU) };
-        if menu.owner == ui {
-            if let Some(h) = local.filter(|h| h.address == menu.player && state == 1) {
-                menu.tick(h, pressed, repeat);
-                return 0;
-            }
-            menu.discard();
-        }
-        if state == 1 && top_row == 4 && pressed & CONFIRM != 0 {
-            if let Some(h) = local {
-                play_sound(1);
-                storage::load_current();
-                menu.open(ui, h, Layout::Smithy, chinese_smithy(ui));
-                return 0;
-            }
-        }
-    }
-    let result = original!(ui);
-    if byte(ui + 4) == 1 && local.is_some() {
-        install_top_row(ui);
-        if row_index(ui) == 4 && top_row != 4 {
-            help(
-                66,
-                chinese_smithy(ui),
-                (
-                    c"选择猎人或随从猫的装备外观。",
-                    c"Change your hunter or Palico equipment look.",
-                ),
-            );
-        }
-    }
-    result
-}
-
-#[forge::hook(offset = 0x6f_0c70)]
-fn smith_close(ui: u32) -> u32 {
-    native_fusion::close_for(ui);
-    {
-        let menu = unsafe { &mut *addr_of_mut!(MENU) };
-        if menu.owner == ui {
-            menu.discard();
-        }
-    }
-    original!(ui)
 }
 
 #[forge::hook(offset = 0x55_bac0)]
@@ -1171,18 +1237,9 @@ fn dialog_text(manager: u32, category: u32, group: u32, index: u32) -> u32 {
     original!(manager, category, group, index)
 }
 
-pub(crate) fn compatible(base: u32) -> bool {
-    [
-        (SMITH_UPDATE, 0xe92d_41f0),
-        (SMITH_CLOSE, 0xe92d_4800),
-        (DIALOG_TEXT, 0xe92d_4070),
-    ]
-    .into_iter()
-    .all(|(address, instruction)| word(base + address) == instruction)
-}
-
-pub(crate) fn install(base: u32) {
-    forge::install_hook!(base, smith_close);
-    forge::install_hook!(base, dialog_text);
-    forge::install_hook!(base, smith_update);
+pub(crate) fn install_help(base: u32) {
+    if word(base + DIALOG_TEXT) == 0xe92d_4070 {
+        forge::install_hook!(base, dialog_text);
+        HELP_READY.store(true, Relaxed);
+    }
 }

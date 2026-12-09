@@ -1,5 +1,6 @@
 """Build named appearance entries from the local GU 1.4.0 Atlas."""
 
+import argparse
 import json
 from pathlib import Path
 import sqlite3
@@ -24,9 +25,8 @@ def rust_string(value):
     return json.dumps(value, ensure_ascii=False).replace("\\u0000", "")
 
 
-def main():
+def main(db_path):
     optional_files = {}
-    db_path = ROOT / ".cache/mhgu_atlas/atlas.sqlite"
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         files = {row[0] for row in db.execute(
             "SELECT path FROM files WHERE path LIKE 'nativeNX/arc/weapon/%/%.arc' "
@@ -47,6 +47,7 @@ def main():
     series_models = [0] * series_count
     weapon_models = [{} for _ in range(15)]
     groups = [{} for _ in range(23)]
+    armor_sets = {}
     for kind, key, name, aliases, fields_json, _, offset in entries:
         name = name.strip()
         if not name or name.casefold() in PLACEHOLDERS:
@@ -115,6 +116,8 @@ def main():
             aliases = " / ".join(alias for alias in aliases.split(" / ") if alias != first)
         en = english(aliases) or name
         key = (model, name, en)
+        if kind == "防具":
+            armor_sets.setdefault(series, {})[part] = key
         old = groups[group].get(key)
         search = {value.translate(FULLWIDTH) for value in (name, en, *aliases.split(" / "))
                   if value and value.casefold() not in PLACEHOLDERS}
@@ -176,10 +179,29 @@ def main():
             )
         lines.append("    ],")
     lines.append("];")
+    lines.append("static ARMOR_SETS: &[ArmorSet] = &[")
+    for series, pieces in sorted(armor_sets.items(), key=lambda pair: (
+            min(groups[15 + part][key][1] for part, key in pair[1].items()), pair[0])):
+        if len(pieces) < 2:
+            continue
+        _, name, en = pieces.get(1, next(iter(pieces.values())))
+        selections = [0] * 5
+        search = set()
+        for part, key in pieces.items():
+            _, _, keywords, selection, _ = groups[15 + part][key]
+            selections[part] = selection | 0x8000
+            search.update(keywords)
+        labels = ', '.join('c' + rust_string(value) for value in (name, en))
+        keywords = rust_string("\n".join(sorted(search)))
+        lines.append(f"    ArmorSet {{ series: {series}, pieces: {selections}, "
+                     f"labels: ({labels}), search: {keywords} }},")
+    lines.append("];")
     out = PROJECT / "src/catalog_data.rs"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("Named entries per category:", *(len(group) for group in groups))
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--atlas", type=Path, default=ROOT / ".cache/mhgu_atlas/atlas.sqlite")
+    main(parser.parse_args().atlas.resolve())

@@ -1,9 +1,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use crate::{
-    BASE, EQUIPMENT_ENTRY, EQUIPMENT_TABLES, UI_MANAGER, byte,
-    smithy::{put8, put16, put32, short},
-    word,
+    BASE, EQUIPMENT_ENTRY, EQUIPMENT_TABLES, UI_MANAGER,
+    appearance::{put8, put16, put32, short},
+    byte, word,
 };
 
 const EQUIP_BOX: u32 = 0x185_6fe8;
@@ -11,7 +11,7 @@ const SORTED_BOX_SLOTS: u32 = 220032;
 const BOX_SELECTION_FLAGS: u32 = 236028;
 const BOX_FUSION_RULES: u32 = 261100;
 const TASK_SYSTEM: u32 = 0x212_6f48;
-const SMITH_UI: u32 = 348;
+use crate::room_service::ROOM_UI;
 const FUSION_BASE: u32 = 132;
 const FUSION_SOURCE: u32 = 136;
 // The equipment serializer includes this spare bit. Native equipment copies
@@ -25,7 +25,6 @@ static CHILD: AtomicU32 = AtomicU32::new(0);
 static CONTEXT: AtomicU32 = AtomicU32::new(0);
 static PANELS: AtomicU32 = AtomicU32::new(0);
 static FLAGS: AtomicU32 = AtomicU32::new(0);
-static LIGHT_VIEWS: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_DETAILS: AtomicBool = AtomicBool::new(false);
 static CHINESE: AtomicBool = AtomicBool::new(false);
 
@@ -55,40 +54,14 @@ fn panel_visibility(ui: u32, mask: u32, show: bool) {
     }
 }
 
-fn lights(smith: u32, show: bool) {
-    let preview = word(smith + 0x3210);
-    if preview == 0 {
-        return;
-    }
-    let set_view = native!(0x88_8238, extern "C" fn(u32, u32));
-    let mut former = LIGHT_VIEWS.load(Relaxed);
-    for index in 0..2 {
-        let light = word(preview + 8 + 4 * index);
-        if light != 0 {
-            if !show {
-                former |= u32::from(short(light + 14) & 0x3ff) << (16 * index);
-            }
-            set_view(
-                light,
-                if show {
-                    (former >> (16 * index)) & 0x3ff
-                } else {
-                    0
-                },
-            );
-        }
-    }
-    LIGHT_VIEWS.store(if show { 0 } else { former }, Relaxed);
-}
-
-pub(crate) fn open(smith: u32, chinese: bool) -> bool {
+pub(crate) fn open(room: u32, chinese: bool) -> bool {
     let base = BASE.load(Relaxed);
     let manager = word(base + UI_MANAGER);
     let tasks = word(base + TASK_SYSTEM);
     if !enabled()
         || tasks == 0
         || manager == 0
-        || word(manager + SMITH_UI) != smith
+        || word(manager + ROOM_UI) != room
         || CHILD.load(Relaxed) != 0
     {
         return false;
@@ -98,23 +71,14 @@ pub(crate) fn open(smith: u32, chinese: bool) -> bool {
         return false;
     }
     native!(0x65_fcec, extern "C" fn(u32) -> u32)(child);
-    let children = word(smith + 52);
-    let mut panels = 0;
-    if children != 0 {
-        for index in 0..word(smith + 48).min(30) {
-            let panel = word(children + 4 * index);
-            if panel != 0 && byte(panel + 24) != 0 {
-                panels |= 1 << index;
-            }
-        }
-    }
+    let panel = crate::room_service::panel(room);
+    let panels = u32::from(panel != 0 && byte(panel + 24) != 0);
     FLAGS.store(u32::from(short(manager + 408)), Relaxed);
     PANELS.store(panels, Relaxed);
     CHINESE.store(chinese, Relaxed);
-    PARENT.store(smith, Relaxed);
+    PARENT.store(room, Relaxed);
     CHILD.store(child, Relaxed);
-    panel_visibility(smith, panels, false);
-    lights(smith, false);
+    panel_visibility(room, panels, false);
     let setup = [0u32; 2];
     let registered = native!(
         0x3e_a218,
@@ -129,8 +93,8 @@ pub(crate) fn open(smith: u32, chinese: bool) -> bool {
     true
 }
 
-pub(crate) fn close_for(smith: u32) {
-    if owns_parent(smith) {
+pub(crate) fn close_for(room: u32) {
+    if owns_parent(room) {
         PARENT.store(0, Relaxed);
         let child = CHILD.load(Relaxed);
         if child != 0 {
@@ -272,19 +236,17 @@ fn close(ui: u32) -> u32 {
     }
     let result = original!(ui);
     if own {
-        let smith = PARENT.swap(0, Relaxed);
+        let room = PARENT.swap(0, Relaxed);
         let manager = word(BASE.load(Relaxed) + UI_MANAGER);
-        if smith != 0
+        if room != 0
             && manager != 0
-            && word(manager + SMITH_UI) == smith
-            && matches!(word(smith + 12) & 7, 1 | 2)
+            && word(manager + ROOM_UI) == room
+            && matches!(word(room + 12) & 7, 1 | 2)
         {
             put16(manager + 408, FLAGS.load(Relaxed) as u16);
-            lights(smith, true);
-            panel_visibility(smith, PANELS.load(Relaxed), true);
-            put8(smith + 4, 0);
+            panel_visibility(room, PANELS.load(Relaxed), true);
+            put32(room + 816, 9);
         }
-        LIGHT_VIEWS.store(0, Relaxed);
     }
     result
 }
@@ -469,7 +431,7 @@ fn compatible(base: u32, anchors: &[(u32, u32)]) -> bool {
     }
 }
 
-pub(crate) fn install(base: u32, smith_ready: bool) {
+pub(crate) fn install(base: u32, room_ready: bool) {
     let retention = [(0x14_91e4, 0xe92d4bf0), (0x0d_adf0, 0xe92d4830)];
     if !compatible(base, &retention) {
         return;
@@ -477,7 +439,7 @@ pub(crate) fn install(base: u32, smith_ready: bool) {
     // Keep existing saved fusions safe even when the custom menu cannot open.
     forge::install_hook!(base, separate);
     forge::install_hook!(base, copy_record);
-    if !smith_ready {
+    if !room_ready {
         return;
     }
     let anchors = [

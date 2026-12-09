@@ -118,7 +118,8 @@ fn load_character(manager: u32, source: u32) -> u32 {
     let result = original!(manager, source);
     if let Some(slot) = valid(word(manager + ACTIVE_SLOT)) {
         storage::load_for(slot);
-        palico::load_for(slot);
+        palico::load_for(slot, false);
+        palico::load_for(slot, true);
     }
     result
 }

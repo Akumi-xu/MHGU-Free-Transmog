@@ -2,21 +2,23 @@
 
 extern crate alloc;
 
+mod appearance;
 mod catalog;
 mod dye;
 mod itembox;
 mod keyboard;
 mod native_fusion;
 mod palico;
+mod pigment;
 mod preview_camera;
+mod room_service;
 mod sets;
 mod slots;
-mod smithy;
 mod storage;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use forge::patch::Patch;
-use log::{error, info};
+use log::error;
 
 const UPDATE: u32 = 0x28_61f0;
 const REQUEST_MODEL: u32 = 0x28_99fc;
@@ -46,7 +48,6 @@ const EQUIP_FLAGS: u32 = 9344;
 const PART_LOAD_STATE: u32 = 4984;
 const PART_MODEL: u32 = 4992;
 const PART_DISPLAY_MODE: u32 = 5056;
-const DEFAULT_DYE_FLAGS: u32 = 1286;
 const MAIN_WEAPON: u32 = 7;
 const SUB_WEAPON: u32 = 8;
 const INSECT_GLAIVE: u8 = 13;
@@ -62,6 +63,7 @@ const STOCK: u16 = 0;
 const EMPTY_LOOK: u16 = u16::MAX;
 static BASE: AtomicU32 = AtomicU32::new(0);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
+static ARMOR_PREVIEW: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static PREVIEW_OWNER: AtomicU32 = AtomicU32::new(0);
 static PREVIEW_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 static PENDING: AtomicU32 = AtomicU32::new(0);
@@ -111,6 +113,20 @@ fn byte(address: u32) -> u8 {
 }
 
 fn hunter(expected: Option<u32>) -> Option<Hunter> {
+    let address = local_player()?;
+    if expected.is_some_and(|player| player != address)
+        || byte(address + PLAYER_FLAGS) & CAT_ACTOR != 0
+    {
+        return None;
+    }
+    let mode = word(address + PLAYER_MODE);
+    if mode > 1 {
+        return None;
+    }
+    equipped_hunter(address, mode == 1, slots::current()?)
+}
+
+fn local_player() -> Option<u32> {
     let base = BASE.load(Relaxed);
     if base == 0 {
         return None;
@@ -125,17 +141,7 @@ fn hunter(expected: Option<u32>) -> Option<Hunter> {
         return None;
     }
     let address = word(manager + 28 + 4 * index);
-    if address == 0
-        || expected.is_some_and(|player| player != address)
-        || byte(address + PLAYER_FLAGS) & CAT_ACTOR != 0
-    {
-        return None;
-    }
-    let mode = word(address + PLAYER_MODE);
-    if mode > 1 {
-        return None;
-    }
-    equipped_hunter(address, mode == 1, slots::current()?)
+    (address != 0).then_some(address)
 }
 
 fn equipped_hunter(address: u32, in_town: bool, slot: usize) -> Option<Hunter> {
@@ -211,11 +217,29 @@ fn preview_model(hunter: Hunter, category: usize, model: u16) {
     }
 }
 
+fn preview_armor_set(hunter: Hunter, pieces: [Option<u16>; 5]) {
+    PREVIEW_OWNER.store(hunter.address, Relaxed);
+    PREVIEW_SLOT.store(hunter.slot as u32, Relaxed);
+    for (part, (pending, piece)) in ARMOR_PREVIEW.iter().zip(pieces).enumerate() {
+        let value = piece.map_or(0, |choice| u32::from(choice) + 1);
+        if pending.swap(value, Relaxed) != value {
+            refresh_category(WEAPON_COUNT + part);
+        }
+    }
+}
+
 fn clear_preview() {
     let previous = PREVIEW.swap(0, Relaxed);
     if previous != 0 {
         let category = (previous >> 16) as usize - 1;
         if previous as u16 != selected(category) {
+            refresh_category(category);
+        }
+    }
+    for (part, pending) in ARMOR_PREVIEW.iter().enumerate() {
+        let previous = pending.swap(0, Relaxed);
+        let category = WEAPON_COUNT + part;
+        if previous != 0 && previous - 1 != u32::from(selected(category)) {
             refresh_category(category);
         }
     }
@@ -241,12 +265,19 @@ fn rendered_selection(hunter: Hunter, category: usize) -> u16 {
 }
 
 fn preview_selection(hunter: Hunter, category: usize) -> Option<u16> {
+    if !hunter.in_town
+        || PREVIEW_OWNER.load(Relaxed) != hunter.address
+        || PREVIEW_SLOT.load(Relaxed) != hunter.slot as u32
+    {
+        return None;
+    }
+    if let Some(part) = category.checked_sub(WEAPON_COUNT) {
+        if let Some(choice) = ARMOR_PREVIEW[part].load(Relaxed).checked_sub(1) {
+            return Some(choice as u16);
+        }
+    }
     let preview = PREVIEW.load(Relaxed);
-    (hunter.in_town
-        && PREVIEW_OWNER.load(Relaxed) == hunter.address
-        && PREVIEW_SLOT.load(Relaxed) == hunter.slot as u32
-        && preview >> 16 == category as u32 + 1)
-        .then_some(preview as u16)
+    (preview >> 16 == category as u32 + 1).then_some(preview as u16)
 }
 
 // The model requests use render part order (chest through head), while the equip update takes head first.
@@ -353,18 +384,41 @@ fn request_model(player: u32, part: u32, stock_model: u32) -> u32 {
 #[forge::hook(offset = 0x28_799c)]
 fn render_part(player: u32, part: u32, arg: u32) -> u32 {
     let result = original!(player, part, arg);
-    if let Some(hunter) = rendered_hunter(player)
-        && let Some(category) = model_category(part, hunter.weapon)
-        && category != KINSECT
-        // The native renderer has already applied the chosen pigment or animated dye.
-        && (part > 4 || byte(hunter.dye_equip + DEFAULT_DYE_FLAGS) & (1 << part) != 0)
-        && let Some((model, palette)) = catalog::appearance_color(
+    let Some(hunter) = rendered_hunter(player) else {
+        return result;
+    };
+    let Some(category) = model_category(part, hunter.weapon).filter(|&id| id != KINSECT) else {
+        return result;
+    };
+    let paint = pigment::effective(hunter, part);
+    let native_default =
+        part > 4 || byte(hunter.dye_equip + pigment::DEFAULT_FLAGS) & (1 << part) != 0;
+    if part < pigment::PARTS as u32 {
+        if byte(player + BARE_FLAGS) & (1 << part) != 0 {
+            return result;
+        }
+        if let Some(color) = paint.filter(|color| !color.is_default()) {
+            if color.effect() == 0 {
+                apply_material(player, part, color.rgba);
+            }
+            // Nonzero modes are resolved by the original animated material path.
+            return result;
+        }
+    }
+    if native_default || paint.is_some() {
+        if let Some((model, palette)) = catalog::appearance_color(
             category,
             rendered_selection(hunter, category),
             hunter.gender,
-        )
-    {
-        apply_palette(player, part, model, palette);
+        ) {
+            apply_palette(player, part, model, palette);
+        } else if paint.is_some() && !native_default {
+            apply_material(
+                player,
+                part,
+                pigment::native_default(hunter.dye_equip, part),
+            );
+        }
     }
     result
 }
@@ -398,7 +452,7 @@ fn reset_part_display(player: u32) -> u32 {
         if entry != 0 {
             let display: extern "C" fn(u32) -> u32 =
                 unsafe { core::mem::transmute(word(word(entry) + 108)) };
-            smithy::put8(object + PART_DISPLAY_MODE, display(entry) as u8);
+            appearance::put8(object + PART_DISPLAY_MODE, display(entry) as u8);
         }
     }
     result
@@ -503,11 +557,9 @@ fn apply_palette(player: u32, part: u32, model: u16, palette: u8) {
     if tables != 0 {
         let lookup: extern "C" fn(&mut u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(base + PALETTE_COLOR) };
-        let apply: extern "C" fn(u32, &u32, u32) -> u32 =
-            unsafe { core::mem::transmute(base + MATERIAL_COLOR) };
         let mut color = 0;
         lookup(&mut color, tables, u32::from(palette));
-        apply(object, &color, 3);
+        apply_material(player, part, color);
         log::debug!(
             "[free_transmog] render part {} model {} palette {} RGBA {:08x}",
             part,
@@ -515,6 +567,15 @@ fn apply_palette(player: u32, part: u32, model: u16, palette: u8) {
             palette,
             color
         );
+    }
+}
+
+fn apply_material(player: u32, part: u32, rgba: u32) {
+    let object = word(player + MODEL_PARTS + 4 * part);
+    if object != 0 {
+        let apply: extern "C" fn(u32, &u32, u32) -> u32 =
+            unsafe { core::mem::transmute(BASE.load(Relaxed) + MATERIAL_COLOR) };
+        apply(object, &rgba, 3);
     }
 }
 
@@ -542,9 +603,10 @@ fn main() {
     }
     BASE.store(base, Relaxed);
     catalog::load_optional_models();
-    let box_ready = itembox::compatible(base);
-    let smith_ready = smithy::compatible(base);
-    dye::init(base, box_ready);
+    let room_ready = room_service::install(base);
+    pigment::install(base);
+    let pigment_box_ready = room_ready && itembox::compatible(base);
+    dye::init(base, pigment_box_ready);
     preview_camera::install(base);
     slots::install(base);
     forge::install_hook!(base, request_model);
@@ -556,17 +618,11 @@ fn main() {
         log::warn!("[free_transmog] weapon hiding disabled: renderer has changed");
     }
     forge::install_hook!(base, update_equipment);
-    if smith_ready {
-        smithy::install(base);
-        info!("[free_transmog] native smithy appearance hook ready");
-    } else {
-        log::warn!("[free_transmog] smithy appearance disabled: menu has changed");
+    if room_ready {
+        appearance::install_help(base);
     }
-    native_fusion::install(base, smith_ready);
-    if box_ready {
+    native_fusion::install(base, room_ready);
+    if dye::enabled() {
         itembox::install(base);
-        info!("[free_transmog] native item box appearance hook ready");
-    } else {
-        log::warn!("[free_transmog] item box appearance disabled: menu has changed");
     }
 }
